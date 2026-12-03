@@ -6,8 +6,12 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('gitdonaldo', {
   isDesktop: true,
   selectRepo: () => ipcRenderer.invoke('gitdonaldo:select-repo'),
-  rememberRepo: (repoPath) => ipcRenderer.send('gitdonaldo:remember-repo', String(repoPath)),
+  rememberTabs: (paths, active) => ipcRenderer.send('gitdonaldo:remember-tabs',
+    Array.isArray(paths) ? paths.map(String) : [], Number(active) || 0),
   onOpenRepoRequest: (cb) => {
     ipcRenderer.on('gitdonaldo:open-repo-request', () => cb());
+  },
+  onCloseTabRequest: (cb) => {
+    ipcRenderer.on('gitdonaldo:close-tab-request', () => cb());
   },
 });

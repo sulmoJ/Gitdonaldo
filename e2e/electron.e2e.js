@@ -25,6 +25,11 @@ g('init', '-q', '-b', 'main');
 g('config', 'user.name', 'T');
 g('config', 'user.email', 't@example.com');
 for (const m of ['one', 'two']) g('-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', m);
+// A second repo for the tab checks.
+const repo2 = fs.mkdtempSync(path.join(os.tmpdir(), 'gd-repo2-'));
+execFileSync('git', ['-C', repo2, 'init', '-q', '-b', 'trunk']);
+execFileSync('git', ['-C', repo2, '-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'solo']);
+fs.mkdirSync(path.join(repo2, 'sub'));
 
 // Isolate settings.json (userData) from the real profile.
 const env = { ...process.env, GITDONALDO_USER_DATA: cfg };
@@ -57,7 +62,7 @@ function rawStatus(port, p, headers) {
   check(prefs.contextIsolation && !prefs.nodeIntegration && prefs.sandbox, 'contextIsolation + sandbox on, nodeIntegration off');
   check(await win.evaluate(() => typeof require === 'undefined' && typeof process === 'undefined'), 'no Node globals in renderer');
   check(JSON.stringify(await win.evaluate(() => Object.keys(window.gitdonaldo).sort()))
-    === JSON.stringify(['isDesktop', 'onOpenRepoRequest', 'rememberRepo', 'selectRepo']), 'bridge exposes only 4 members');
+    === JSON.stringify(['isDesktop', 'onCloseTabRequest', 'onOpenRepoRequest', 'rememberTabs', 'selectRepo']), 'bridge exposes only 5 members');
 
   // ---- backend hardening --------------------------------------------------------------
   const api = `${url.origin}/api/repo?repo=${encodeURIComponent(repo)}`;
@@ -90,6 +95,52 @@ function rawStatus(port, p, headers) {
   await win.waitForFunction(() => document.querySelectorAll('#commitList li').length === 3);
   check(execFileSync('git', ['-C', repo, 'log', '-1', '--format=%s']).toString().trim() === 'three', 'stage + commit from the UI');
 
+  // ---- tabs: open a second repo next to the first ---------------------------------------
+  const tabCount = () => win.locator('#tabList .tab').count();
+  const activeLabel = () => win.textContent('#tabList .tab.active .tab-label');
+  await win.click('#commitList li:nth-child(2)');
+  await win.waitForFunction(() => document.querySelector('#detailBody h2')?.textContent === 'two');
+  await win.fill('#commitMsg', 'draft for repo 1');
+  await app.evaluate(({ dialog }, p) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [p] }); }, repo2);
+  await win.click('#newTabBtn');
+  await win.waitForFunction(() => document.querySelectorAll('#commitList li').length === 1);
+  check(await tabCount() === 2 && await activeLabel() === path.basename(repo2), 'open in a new tab: 2 tabs, second active');
+  check((await win.textContent('#repoinfo')).includes('trunk'), 'second tab shows its own repo');
+  check(await win.inputValue('#commitMsg') === '' && await win.isHidden('#detailBody'), 'new tab starts with an empty draft and no selection');
+
+  await win.click('#tabList .tab:nth-child(1)');
+  await win.waitForFunction(() => document.querySelectorAll('#commitList li').length === 3);
+  await win.waitForFunction(() => document.querySelector('#detailBody h2')?.textContent === 'two');
+  check(await win.inputValue('#commitMsg') === 'draft for repo 1', 'switching back restores the draft');
+  check(await win.locator('#commitList li.selected').count() === 1, 'switching back restores the selected commit');
+
+  await win.keyboard.press('Control+Tab');
+  await win.waitForFunction(() => document.querySelectorAll('#commitList li').length === 1);
+  check(await activeLabel() === path.basename(repo2), 'Ctrl+Tab cycles to the next tab');
+
+  // Opening a subdirectory of an already open repo focuses that tab instead of duplicating it.
+  await win.click('#tabList .tab:nth-child(1)');
+  await win.waitForFunction(() => document.querySelectorAll('#commitList li').length === 3);
+  await app.evaluate(({ dialog }, p) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [p] }); }, path.join(repo2, 'sub'));
+  await win.click('#openBtn');
+  await win.waitForFunction(() => document.querySelectorAll('#tabList .tab').length === 2
+    && document.querySelectorAll('#commitList li').length === 1);
+  check(await activeLabel() === path.basename(repo2), 'subdir of an open repo reuses its tab');
+
+  const saved = () => JSON.parse(fs.readFileSync(path.join(cfg, 'settings.json'), 'utf8'));
+  await sleep(200);
+  check(JSON.stringify(saved().openRepos) === JSON.stringify([repo, repo2].map((p) => fs.realpathSync(p)))
+    || JSON.stringify(saved().openRepos) === JSON.stringify([repo, repo2]), `open tabs saved ${JSON.stringify(saved().openRepos)}`);
+
+  await win.click('#tabList .tab.active .tab-close');
+  await win.waitForFunction(() => document.querySelectorAll('#tabList .tab').length === 1
+    && document.querySelectorAll('#commitList li').length === 3);
+  check(await activeLabel() === path.basename(repo), 'closing the active tab shows the neighbour');
+  await win.click('#newTabBtn'); // reopen repo2 so the relaunch check sees two tabs
+  await win.waitForFunction(() => document.querySelectorAll('#tabList .tab').length === 2
+    && document.querySelectorAll('#commitList li').length === 1);
+  check(errors.length === 0, `no renderer errors after tab use ${errors.length ? JSON.stringify(errors) : ''}`);
+
   // ---- navigation lock (keep last: Playwright treats the cancelled navigation as pending)
   await win.evaluate(() => { location.href = 'https://example.com/'; });
   await sleep(800);
@@ -101,7 +152,8 @@ function rawStatus(port, p, headers) {
   app = await electron.launch({ executablePath: exe, args: appArgs, env });
   win = await app.firstWindow();
   await win.waitForSelector('#commitList li', { timeout: 15000 });
-  check((await win.textContent('#repoinfo')).includes(path.basename(repo)), 'relaunch reopens the last repo');
+  check((await win.textContent('#repoinfo')).includes('trunk'), 'relaunch reopens the last active tab');
+  check(await win.locator('#tabList .tab').count() === 2, 'relaunch restores both tabs');
   const second = spawnSync(exe, appArgs, { env, timeout: 15000 });
   check(second.status === 0 && !second.error, 'second launch exits (single-instance lock)');
   await app.close();

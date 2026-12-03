@@ -11,7 +11,7 @@ const laneColor = (i) => LANE_COLORS[((i % LANE_COLORS.length) + LANE_COLORS.len
 
 const $ = (id) => document.getElementById(id);
 const state = {
-  repo: null, commits: [], refs: [], selected: null, repoPath: undefined,
+  repo: null, commits: [], refs: [], selected: null,
   status: null, aheadBehind: null, opState: null, stashes: [], workOpen: true, busy: false,
 };
 
@@ -20,15 +20,12 @@ const desktop = window.gitdonaldo;
 // Per-launch API token (desktop mode passes it in the page URL).
 const API_TOKEN = new URL(location.href).searchParams.get('token');
 
-function qsRepo() {
-  return new URL(location.href).searchParams.get('repo') || undefined;
-}
 function authHeaders(extra = {}) {
   return API_TOKEN ? { ...extra, 'x-gitdonaldo-token': API_TOKEN } : extra;
 }
 function apiUrl(ep, params = {}) {
   const u = new URL(ep, location.origin);
-  const repo = state.repoPath || qsRepo();
+  const repo = activeTab().path;
   if (repo) u.searchParams.set('repo', repo);
   for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
   return u;
@@ -978,11 +975,256 @@ function renderRemoteBar() {
   $('pushBtn').title = ab.noUpstream ? 'upstream을 설정하며 push (git push -u)' : `${ab.upstream}(으)로 push`;
 }
 
+// ---- repo tabs ---------------------------------------------------------------------------
+
+/**
+ * Each tab is one repo. Only the active tab is loaded; switching re-queries the server (it is
+ * stateless) and restores what the tab was showing: selected commit, branch focus, scroll,
+ * working-area toggle and the unfinished commit message.
+ *   path  : repo path sent as ?repo= ('' = server default in browser mode)
+ *   blank : a new browser-mode tab that waits for a path instead of loading the server default
+ *   ui    : saved view state while the tab is in the background
+ */
+const TABS_KEY = 'gitdonaldo.tabs';
+const tabs = { list: [], active: 0 };
+let tabSeq = 0;
+const makeTab = (path = '', extra = {}) => ({ id: ++tabSeq, path, name: '', dirty: 0, error: false, blank: false, ui: null, ...extra });
+const activeTab = () => tabs.list[tabs.active];
+const baseName = (p) => String(p).replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+
+function initTabs() {
+  const url = new URL(location.href);
+  const fromUrl = [...new Set(url.searchParams.getAll('repo').filter(Boolean))];
+  let paths = [], active = 0;
+  if (desktop) {
+    // The main process passes the saved tabs in the window URL.
+    paths = fromUrl;
+    active = Number(url.searchParams.get('active')) || 0;
+  } else {
+    try {
+      const saved = JSON.parse(localStorage.getItem(TABS_KEY)) || {};
+      if (Array.isArray(saved.paths)) paths = saved.paths.filter((p) => typeof p === 'string' && p);
+      active = Number(saved.active) || 0;
+    } catch { /* storage unavailable */ }
+    // ?repo= in the page URL opens (or focuses) that repo on top of the saved tabs.
+    fromUrl.forEach((p, k) => {
+      let i = paths.indexOf(p);
+      if (i < 0) { paths.push(p); i = paths.length - 1; }
+      if (k === 0) active = i;
+    });
+  }
+  tabs.list = (paths.length ? paths : ['']).map((p) => makeTab(p));
+  tabs.active = Math.min(Math.max(0, active), tabs.list.length - 1);
+  $('repoInput').value = activeTab().path;
+}
+
+function saveTabs() {
+  const open = tabs.list.filter((t) => t.path && !t.error);
+  const active = Math.max(0, open.indexOf(activeTab()));
+  if (desktop) { desktop.rememberTabs(open.map((t) => t.path), active); return; }
+  try { localStorage.setItem(TABS_KEY, JSON.stringify({ paths: open.map((t) => t.path), active })); } catch { /* storage unavailable */ }
+}
+
+function captureUi(t) {
+  t.ui = {
+    selected: state.selected, focusRef: state.focusRef, workOpen: state.workOpen,
+    scrollTop: $('graphScroll').scrollTop,
+    msg: $('commitMsg').value, coAuthors: $('coAuthors').value, amend: $('amendChk').checked,
+  };
+}
+
+function restoreUi(t) {
+  const u = t.ui || {};
+  state.focusRef = u.focusRef || null;
+  state.workOpen = u.workOpen !== undefined ? u.workOpen : true;
+  $('commitMsg').value = u.msg || '';
+  $('coAuthors').value = u.coAuthors || '';
+  $('amendChk').checked = Boolean(u.amend);
+}
+
+/** Show the active tab: drop the previous repo's view, restore this tab's and load it. */
+function enterTab() {
+  hideMenu();
+  if (closeModal) closeModal(null);
+  resetView();
+  restoreUi(activeTab());
+  $('repoinfo').textContent = 'loading…';
+  $('repoInput').value = activeTab().path;
+  renderTabs();
+  saveTabs();
+  load({ restore: true });
+}
+
+function switchTab(i) {
+  if (i === tabs.active || !tabs.list[i]) return;
+  if (state.busy) { toast('작업이 끝난 뒤 탭을 바꿀 수 있습니다.', 'warn'); return; }
+  captureUi(activeTab());
+  tabs.active = i;
+  enterTab();
+}
+
+function closeTab(i) {
+  if (!tabs.list[i]) return;
+  const wasActive = i === tabs.active;
+  if (wasActive && state.busy) { toast('작업이 끝난 뒤 탭을 닫을 수 있습니다.', 'warn'); return; }
+  tabs.list.splice(i, 1);
+  if (!tabs.list.length) tabs.list.push(makeTab('', { blank: !desktop }));
+  if (wasActive) {
+    tabs.active = Math.min(i, tabs.list.length - 1);
+    enterTab();
+  } else {
+    if (i < tabs.active) tabs.active--;
+    renderTabs();
+    saveTabs();
+  }
+}
+
+/** Open a repo: focus its tab if already open, reuse an empty active tab, or add a new tab. */
+function openRepo(path) {
+  const existing = tabs.list.findIndex((t) => t.path === path);
+  if (existing === tabs.active) { load(); return; }
+  if (existing >= 0) { switchTab(existing); return; }
+  if (state.busy) { toast('작업이 끝난 뒤 레포를 열 수 있습니다.', 'warn'); return; }
+  const cur = activeTab();
+  if (!cur.path) {
+    Object.assign(cur, { path, name: '', ui: null, error: false, blank: false });
+  } else {
+    captureUi(cur);
+    tabs.list.splice(tabs.active + 1, 0, makeTab(path));
+    tabs.active++;
+  }
+  enterTab();
+}
+
+function newTab() {
+  if (desktop) { openRepoDialog(); return; }
+  if (state.busy) { toast('작업이 끝난 뒤 탭을 열 수 있습니다.', 'warn'); return; }
+  captureUi(activeTab());
+  tabs.list.push(makeTab('', { blank: true }));
+  tabs.active = tabs.list.length - 1;
+  enterTab();
+  $('repoInput').focus();
+}
+
+/**
+ * The server resolves a subdirectory to the repo's top level. If that turns out to be a repo
+ * another tab already shows, drop the duplicate and switch to the existing tab.
+ */
+function dedupeActiveTab() {
+  const cur = activeTab();
+  const other = tabs.list.findIndex((t) => t !== cur && t.path === cur.path);
+  if (other < 0) return false;
+  const keep = tabs.list[other];
+  tabs.list.splice(tabs.active, 1);
+  tabs.active = tabs.list.indexOf(keep);
+  toast(`${cur.name || baseName(cur.path)}은(는) 이미 열려 있어 그 탭으로 이동했습니다.`, 'warn');
+  enterTab();
+  return true;
+}
+
+let dragTabFrom = null;
+function moveTab(from, to) {
+  if (from === to || from + 1 === to) return;
+  const act = activeTab();
+  const [t] = tabs.list.splice(from, 1);
+  tabs.list.splice(to > from ? to - 1 : to, 0, t);
+  tabs.active = tabs.list.indexOf(act);
+  renderTabs();
+  saveTabs();
+}
+
+function renderTabs() {
+  const box = $('tabList');
+  box.innerHTML = '';
+  tabs.list.forEach((t, i) => {
+    const on = i === tabs.active;
+    const label = t.name || (t.path ? baseName(t.path) : (desktop || t.blank ? '새 탭' : '기본 레포'));
+    const tab = el('div', `tab${on ? ' active' : ''}${t.error ? ' error' : ''}`);
+    tab.setAttribute('role', 'tab');
+    tab.setAttribute('aria-selected', String(on));
+    tab.dataset.path = t.path;
+    tab.title = (t.path || label) + (i < 9 ? `\nCtrl/Cmd+${i + 1}` : '') + '\n가운데 클릭: 닫기 · 드래그: 순서 바꾸기';
+    if (t.dirty && !t.error) {
+      const dot = el('span', 'tab-dirty');
+      dot.title = `변경 ${t.dirty}개 (마지막으로 불러온 시점)`;
+      tab.appendChild(dot);
+    }
+    tab.appendChild(el('span', 'tab-label', label));
+    const x = el('button', 'tab-close', '×');
+    x.title = '탭 닫기';
+    x.addEventListener('click', (e) => { e.stopPropagation(); closeTab(i); });
+    tab.appendChild(x);
+    tab.addEventListener('click', () => switchTab(i));
+    tab.addEventListener('auxclick', (e) => { if (e.button === 1) { e.preventDefault(); closeTab(i); } });
+
+    tab.draggable = true;
+    tab.addEventListener('dragstart', (e) => {
+      dragTabFrom = i;
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', t.path || label);
+    });
+    tab.addEventListener('dragend', () => {
+      dragTabFrom = null;
+      box.querySelectorAll('.drop-before, .drop-after').forEach((n) => n.classList.remove('drop-before', 'drop-after'));
+    });
+    const after = (e) => { const r = tab.getBoundingClientRect(); return e.clientX > r.left + r.width / 2; };
+    tab.addEventListener('dragover', (e) => {
+      if (dragTabFrom == null) return;
+      e.preventDefault();
+      const a = after(e);
+      tab.classList.toggle('drop-after', a);
+      tab.classList.toggle('drop-before', !a);
+    });
+    tab.addEventListener('dragleave', () => tab.classList.remove('drop-before', 'drop-after'));
+    tab.addEventListener('drop', (e) => {
+      if (dragTabFrom == null) return;
+      e.preventDefault();
+      tab.classList.remove('drop-before', 'drop-after');
+      moveTab(dragTabFrom, i + (after(e) ? 1 : 0));
+    });
+    box.appendChild(tab);
+  });
+  const act = box.children[tabs.active];
+  if (act) act.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+$('newTabBtn').addEventListener('click', newTab);
+$('newTabBtn').title = desktop ? '레포 열기 (새 탭)' : '새 탭';
+$('tabList').addEventListener('wheel', (e) => {
+  if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) { $('tabList').scrollLeft += e.deltaY; e.preventDefault(); }
+}, { passive: false });
+
+// Ctrl+Tab / Ctrl+Shift+Tab (also Ctrl+PageDown/PageUp) cycle tabs; Ctrl/Cmd+1…8 pick one, 9 = last.
+document.addEventListener('keydown', (e) => {
+  if (closeModal || tabs.list.length < 2) return;
+  const n = tabs.list.length;
+  let to = null;
+  if (e.ctrlKey && (e.key === 'Tab' || e.key === 'PageDown' || e.key === 'PageUp')) {
+    const back = e.key === 'PageUp' || (e.key === 'Tab' && e.shiftKey);
+    to = (tabs.active + (back ? n - 1 : 1)) % n;
+  } else if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && /^[1-9]$/.test(e.key)) {
+    to = e.key === '9' ? n - 1 : Number(e.key) - 1;
+    if (to >= n) return;
+  }
+  if (to == null) return;
+  e.preventDefault();
+  switchTab(to);
+});
+
 // ---- load --------------------------------------------------------------------------------
 
-async function load() {
-  if (desktop && !state.repoPath && !qsRepo()) {
-    $('repoinfo').innerHTML = '<span class="hint">📂 열기 버튼으로 git 저장소 폴더를 선택하세요</span>';
+let loadSeq = 0;
+/** restore: re-apply the active tab's saved selection and scroll position (tab switch). */
+async function load({ restore = false } = {}) {
+  const tab = activeTab();
+  const seq = ++loadSeq;
+  if (!tab.path && (desktop || tab.blank)) {
+    resetView();
+    $('repoinfo').innerHTML = desktop
+      ? '<span class="hint">📂 열기 버튼으로 git 저장소 폴더를 선택하세요</span>'
+      : '<span class="hint">repo 경로를 입력하세요</span>';
+    $('sbLeft').textContent = '—';
+    renderTabs();
     return;
   }
   try {
@@ -990,7 +1232,10 @@ async function load() {
       api('/api/repo'), api('/api/refs'), api('/api/commits', { limit: 400 }), api('/api/status'),
       api('/api/ahead-behind'), api('/api/op-state'), api('/api/stashes'),
     ]);
+    if (seq !== loadSeq) return; // another tab (or a newer reload) took over meanwhile
     if (repo.error) throw new Error(repo.error);
+    Object.assign(tab, { path: repo.path, name: repo.name, dirty: status.count || 0, error: false, blank: false });
+    if (dedupeActiveTab()) return;
     const repoChanged = !state.repo || state.repo.path !== repo.path;
     Object.assign(state, { repo, refs, commits, status, aheadBehind, opState, stashes });
 
@@ -1016,23 +1261,41 @@ async function load() {
       const li = document.querySelector(`#commitList li[data-hash="${state.selected}"]`);
       if (li) li.classList.add('selected');
     }
+    if (restore && tab.ui) {
+      $('graphScroll').scrollTop = tab.ui.scrollTop || 0;
+      const li = tab.ui.selected && document.querySelector(`#commitList li[data-hash="${tab.ui.selected}"]`);
+      if (li) selectCommit(tab.ui.selected, li);
+    }
     $('sbLeft').textContent = repo.path;
-    if (desktop) desktop.rememberRepo(repo.path);
+    renderTabs();
+    saveTabs();
   } catch (e) {
+    if (seq !== loadSeq) return;
+    tab.error = e.message !== 'no repo selected';
+    resetView();
     $('repoinfo').innerHTML = e.message === 'no repo selected'
       ? '<span class="hint">repo 경로를 입력하세요</span>'
       : `<span class="error">${escapeHtml(e.message)}</span>`;
-    Object.assign(state, { repo: null, status: null, opState: null, aheadBehind: null, stashes: [] });
-    $('commitList').innerHTML = '';
-    $('graph').innerHTML = '';
-    state.focusRef = null;
-    applyFocus(false);
-    for (const id of ['localRefs', 'remoteRefs', 'tagRefs', 'stashList']) $(id).innerHTML = '';
-    clearDetail();
-    renderWorkArea();
-    renderOpBanner();
-    $('remotebar').hidden = true;
+    renderTabs();
+    saveTabs();
   }
+}
+
+/** Empty every repo-specific view (error, blank tab, or before showing another tab). */
+function resetView() {
+  Object.assign(state, { repo: null, commits: [], refs: [], graph: null, status: null, opState: null, aheadBehind: null, stashes: [] });
+  $('commitList').innerHTML = '';
+  $('graph').innerHTML = '';
+  state.focusRef = null;
+  applyFocus(false);
+  for (const id of ['localRefs', 'remoteRefs', 'tagRefs', 'stashList']) $(id).innerHTML = '';
+  for (const id of ['localCount', 'remoteCount', 'tagCount', 'stashCount']) $(id).textContent = '0';
+  $('status').textContent = '—';
+  detailSeq++; // drop a commit detail still in flight
+  clearDetail();
+  renderWorkArea();
+  renderOpBanner();
+  $('remotebar').hidden = true;
 }
 
 // ---- wiring ------------------------------------------------------------------------------
@@ -1114,19 +1377,27 @@ for (const id of ['graphScroll', 'sidebar', 'detail', 'unstagedList', 'stagedLis
   n.addEventListener('mouseleave', () => n.classList.remove('sb-hover'));
 }
 
-$('refreshBtn').addEventListener('click', load);
+$('refreshBtn').addEventListener('click', () => load());
 $('focusClearBtn').addEventListener('click', clearFocus);
 async function openRepoDialog() {
   const picked = await desktop.selectRepo();
-  if (picked) { state.repoPath = picked; load(); }
+  if (picked) openRepo(picked);
 }
 if (desktop) {
   $('openBtn').hidden = false;
+  $('openBtn').title = '폴더 열기 (새 탭)';
   $('openBtn').addEventListener('click', openRepoDialog);
   desktop.onOpenRepoRequest(openRepoDialog);
+  desktop.onCloseTabRequest(() => closeTab(tabs.active));
 }
 $('repoInput').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') { state.repoPath = e.target.value.trim(); load(); }
+  if (e.key !== 'Enter') return;
+  const v = e.target.value.trim();
+  const other = v ? tabs.list.findIndex((t, k) => k !== tabs.active && t.path === v) : -1;
+  if (other >= 0) { switchTab(other); return; }
+  if (state.busy) { toast('작업이 끝난 뒤 레포를 바꿀 수 있습니다.', 'warn'); return; }
+  Object.assign(activeTab(), { path: v, name: '', ui: null, error: false, blank: false });
+  load();
 });
 
 $('status').addEventListener('click', () => { state.workOpen = !state.workOpen; renderWorkArea(); });
@@ -1192,4 +1463,6 @@ $('pushMoreBtn').addEventListener('click', (e) => {
   ]);
 });
 
-load();
+initTabs();
+renderTabs();
+load({ restore: true });

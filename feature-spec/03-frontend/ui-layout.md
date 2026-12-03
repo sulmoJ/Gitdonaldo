@@ -45,7 +45,7 @@
 6. Working dir 상태 표시 ([refs-sidebar](./refs-sidebar.md))
 7. `layout()` → `drawGraph()` → `renderList()` → `renderRefs()`
 8. 하단 `#sbLeft`에 레포 경로
-9. 데스크톱 앱이면 `rememberRepo(경로)`로 마지막 레포 저장
+9. 탭 이름·경로를 갱신하고 탭 목록을 저장한다 ([repo-tabs](./repo-tabs.md)). 다른 탭이 같은 레포를 이미 열고 있으면 이 탭을 닫고 그 탭으로 옮긴다.
 
 ### 에러 시
 

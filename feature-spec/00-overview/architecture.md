@@ -21,7 +21,7 @@
 │        └─ 127.0.0.1:<임의 포트> ── execFile('git', ...) ──▶ 로컬 저장소      │
 │                                                                            │
 │ Renderer (sandbox) ── http://127.0.0.1:<포트>/?token=…[&repo=…]             │
-│  ├─ electron/preload.js  window.gitdonaldo (폴더 선택 등 4개 함수)          │
+│  ├─ electron/preload.js  window.gitdonaldo (폴더 선택 등 5개 멤버)          │
 │  └─ public/ index.html · app.js · style.css (브라우저 모드와 같은 파일)      │
 └────────────────────────────────────────────────────────────────────────────┘
 ```

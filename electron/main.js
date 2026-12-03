@@ -12,9 +12,11 @@ const { start } = require('../server.js');
 
 const IPC = {
   selectRepo: 'gitdonaldo:select-repo',
-  rememberRepo: 'gitdonaldo:remember-repo',
+  rememberTabs: 'gitdonaldo:remember-tabs',
   openRepoRequest: 'gitdonaldo:open-repo-request',
+  closeTabRequest: 'gitdonaldo:close-tab-request',
 };
+const MAX_TABS = 50;
 
 let backend = null;   // { port, url, close }
 let token = null;     // per-launch API token
@@ -66,10 +68,17 @@ function isAppUrl(u) {
   return backend && typeof u === 'string' && (u === backend.url || u.startsWith(backend.url + '/'));
 }
 
+// Reopens the saved tabs (openRepos) whose folders still exist. Settings written before tabs
+// existed only have lastRepo, which becomes a single tab.
 function startUrl() {
   const q = new URLSearchParams({ token });
-  const { lastRepo } = readSettings();
-  if (typeof lastRepo === 'string' && lastRepo && fs.existsSync(lastRepo)) q.set('repo', lastRepo);
+  const { openRepos, activeRepo, lastRepo } = readSettings();
+  const usable = (p) => typeof p === 'string' && p && fs.existsSync(p);
+  let repos = Array.isArray(openRepos) ? [...new Set(openRepos.filter(usable))].slice(0, MAX_TABS) : [];
+  if (!repos.length && usable(lastRepo)) repos = [lastRepo];
+  for (const r of repos) q.append('repo', r);
+  const active = repos.indexOf(activeRepo || lastRepo);
+  if (active > 0) q.set('active', String(active));
   return `${backend.url}/?${q}`;
 }
 
@@ -99,6 +108,10 @@ function requestOpenRepo() {
   if (mainWindow) mainWindow.webContents.send(IPC.openRepoRequest);
 }
 
+function requestCloseTab() {
+  if (mainWindow) mainWindow.webContents.send(IPC.closeTabRequest);
+}
+
 function buildMenu() {
   const isMac = process.platform === 'darwin';
   const template = [
@@ -107,8 +120,9 @@ function buildMenu() {
       label: 'File',
       submenu: [
         { label: 'Open Repository…', accelerator: 'CmdOrCtrl+O', click: requestOpenRepo },
+        { label: 'Close Tab', accelerator: 'CmdOrCtrl+W', click: requestCloseTab },
         { type: 'separator' },
-        isMac ? { role: 'close' } : { role: 'quit' },
+        isMac ? { role: 'close', accelerator: 'CmdOrCtrl+Shift+W' } : { role: 'quit' },
       ],
     },
     {
@@ -156,9 +170,11 @@ function registerIpc() {
     });
     return canceled || !filePaths.length ? null : filePaths[0];
   });
-  ipcMain.on(IPC.rememberRepo, (event, repoPath) => {
-    if (!fromApp(event) || typeof repoPath !== 'string' || !repoPath) return;
-    writeSettings({ lastRepo: repoPath });
+  ipcMain.on(IPC.rememberTabs, (event, paths, active) => {
+    if (!fromApp(event) || !Array.isArray(paths)) return;
+    const openRepos = paths.filter((p) => typeof p === 'string' && p).slice(0, MAX_TABS);
+    const activeRepo = openRepos[Number.isInteger(active) ? active : 0] || null;
+    writeSettings({ openRepos, activeRepo, ...(activeRepo ? { lastRepo: activeRepo } : {}) });
   });
 }
 

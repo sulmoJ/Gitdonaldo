@@ -38,6 +38,7 @@ Gitdonaldo의 현재 구현(v0.2.1, Electron 데스크톱 앱 포함) 기준 기
   - [refs-sidebar.md](./03-frontend/refs-sidebar.md) — Working dir 상태, 브랜치·태그 목록
   - [commit-detail.md](./03-frontend/commit-detail.md) — 커밋 상세 패널
   - [repo-selection.md](./03-frontend/repo-selection.md) — 대상 레포 지정과 새로고침
+  - [repo-tabs.md](./03-frontend/repo-tabs.md) — 여러 레포를 탭으로 열기
   - [working-area.md](./03-frontend/working-area.md) — 스테이징 2열과 커밋 박스
   - [git-actions.md](./03-frontend/git-actions.md) — 원격 바, 컨텍스트 메뉴, 확인 다이얼로그, 토스트, 작업 배너
 - 04-design

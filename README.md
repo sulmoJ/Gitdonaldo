@@ -18,7 +18,7 @@ npm run app          # 개발 실행
 npm run dist         # macOS dmg (arm64, x64) → dist/  ※ macOS에서 실행
 ```
 
-- 실행하면 `📂 열기`(또는 `Ctrl/Cmd+O`)로 git 저장소 폴더를 고른다. 다음 실행 때 마지막 레포가 열린다.
+- 실행하면 `📂 열기`(또는 `Ctrl/Cmd+O`)로 git 저장소 폴더를 고른다. 여러 레포를 탭으로 열 수 있고(`Ctrl+Tab` 전환, `Ctrl/Cmd+W` 닫기), 다음 실행 때 열려 있던 탭이 다시 열린다.
 - 앱 내부 서버는 `127.0.0.1`의 임의 포트에 뜨고, 실행마다 바뀌는 토큰이 있어야 API에 접근할 수 있다.
 - git을 못 찾으면 안내 창이 뜬다. 다른 위치의 git은 설정 파일(`settings.json`)의 `gitPath`로 지정한다.
 
