@@ -777,11 +777,18 @@ function setRefsHidden(target, hide) {
       }
     }
   }
-  saveHidden([...new Set(list)]);
+  applyHidden([...new Set(list)]);
+}
+
+function applyHidden(list) {
+  saveHidden(list);
   if (state.focusRef && isHiddenRef({ refname: state.focusRef })) state.focusRef = null;
   renderRefs(state.refs);
   load();
 }
+
+/** Show every ref again (the "모두 보이기" link next to the hidden count). */
+const showAllRefs = () => applyHidden([]);
 
 const EYE_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M1 8s2.6-5 7-5 7 5 7 5-2.6 5-7 5-7-5-7-5z" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="8" cy="8" r="2.2" fill="currentColor"/></svg>';
 const EYE_OFF_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M1 8s2.6-5 7-5 7 5 7 5-2.6 5-7 5-7-5-7-5z" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M2.5 13.5l11-11" stroke="currentColor" stroke-width="1.4"/></svg>';
@@ -799,6 +806,8 @@ function eyeButton(hidden, what, onToggle) {
   b.addEventListener('click', (e) => { e.stopPropagation(); onToggle(); });
   b.addEventListener('dblclick', (e) => e.stopPropagation());
   b.addEventListener('mousedown', (e) => e.stopPropagation());
+  // Inside a section header (role=button): Enter/Space must not also fold the section.
+  b.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') e.stopPropagation(); });
   return b;
 }
 
@@ -932,12 +941,29 @@ function renderRefs(refs) {
   const fill = (ulId, countId, arr, type) => {
     const ul = $(ulId); ul.innerHTML = '';
     $(countId).textContent = arr.length;
+    sectionEye(type, arr);
     // Tags stay flat (names like v1.0 rarely use "/"); branches fold on "/".
     renderTree(ul, type === 'tag' ? { dirs: new Map(), leaves: arr.map((r) => ({ ref: r, name: r.short })) } : refTree(arr), type, 0);
   };
   fill('localRefs', 'localCount', groups.local, 'local');
   fill('remoteRefs', 'remoteCount', groups.remote, 'remote');
   fill('tagRefs', 'tagCount', groups.tag, 'tag');
+}
+
+const SECTION_NAME = { local: 'LOCAL 브랜치 전체', remote: 'REMOTE 브랜치 전체', tag: '태그 전체' };
+
+/** Eye toggle in a LOCAL/REMOTE/TAGS header: hides or shows every ref of that section at once. */
+function sectionEye(type, refs) {
+  const head = document.querySelector(`.sec[data-sec="${type}"] > .sec-toggle`);
+  head.querySelector('.eye')?.remove();
+  head.classList.remove('hidden-ref');
+  if (!refs.length) return;
+  const nHidden = refs.filter((r) => isHiddenRef(r)).length;
+  const hidden = nHidden === refs.length ? true : (nHidden ? 'some' : false);
+  if (hidden === true) head.classList.add('hidden-ref');
+  const b = eyeButton(hidden, SECTION_NAME[type], () => setRefsHidden(REF_PREFIX[type], hidden !== true));
+  if (nHidden) b.title += ` · 숨김 ${nHidden}/${refs.length}개`;
+  head.appendChild(b);
 }
 
 function renderStashes(stashes) {
@@ -1288,7 +1314,8 @@ document.addEventListener('keydown', (e) => {
 
 function hiddenNote(refs) {
   const n = refs.filter((r) => isListedRef(r) && isHiddenRef(r)).length;
-  return n ? ` · <span class="hint" title="사이드바의 눈 아이콘으로 다시 보이게 할 수 있습니다">ref ${n}개 숨김</span>` : '';
+  return n ? ` · <span class="hint" title="사이드바의 눈 아이콘으로 다시 보이게 할 수 있습니다">ref ${n}개 숨김</span>`
+    + ' <button type="button" class="linkbtn" data-act="show-all-refs" title="숨긴 브랜치·태그를 모두 그래프에 다시 보이기">모두 보이기</button>' : '';
 }
 
 let loadSeq = 0;
@@ -1319,6 +1346,7 @@ async function load({ restore = false } = {}) {
     Object.assign(state, { repo, refs, commits, status, aheadBehind, opState, stashes });
 
     $('repoinfo').innerHTML = `<b>${escapeHtml(repo.name)}</b> · on <b>${escapeHtml(repo.currentBranch)}</b> · ${commits.length} commits loaded${hiddenNote(refs)}`;
+    $('repoinfo').querySelector('[data-act="show-all-refs"]')?.addEventListener('click', showAllRefs);
     $('repoInput').value = repo.path;
 
     renderStatusSummary(status);

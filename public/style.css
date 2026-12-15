@@ -398,3 +398,22 @@ body.resizing.row-resize, body.resizing.row-resize * { cursor: row-resize !impor
 .reflist li.hidden-ref > .label, .reflist li.hidden-ref > .dot, .reflist li.hidden-ref > .folder-icon,
 .reflist li.hidden-ref > .mini, .reflist li.hidden-ref > .ab { opacity: .4; }
 .reflist li.hidden-ref > .label { text-decoration: line-through; }
+
+/* Section-wide eye toggle (LOCAL / REMOTE / TAGS header): hide or show the whole section */
+.sec-toggle .eye {
+  flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; margin-left: auto; padding: 0; border: 0; border-radius: 4px;
+  background: none; color: var(--fg-dim); cursor: pointer; visibility: hidden;
+}
+.sec-toggle:hover .eye, .sec-toggle .eye:focus-visible, .sec-toggle .eye.off, .sec-toggle .eye.some { visibility: visible; }
+.sec-toggle .eye:hover { background: rgba(255,255,255,.1); color: var(--fg); }
+.sec-toggle .eye.some { opacity: .55; }
+.sec-toggle.hidden-ref { text-decoration: line-through; }
+.sec-toggle.hidden-ref .eye { text-decoration: none; }
+
+/* "모두 보이기" next to the hidden-ref count in the top bar */
+.linkbtn {
+  padding: 0 2px; border: 0; background: none; font: inherit; color: var(--accent);
+  text-decoration: underline; cursor: pointer;
+}
+.linkbtn:hover { color: var(--fg); }
