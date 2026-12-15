@@ -151,10 +151,24 @@ async function apiRefs(repo) {
   return refs;
 }
 
-async function apiCommits(repo, limit) {
+/** A ref to leave out of the graph: a full refname, or a folder as "refs/…/<dir>/*". */
+const HIDE_RE = /^refs\/[^\s*?[\\~^:]+\*?$/;
+
+/**
+ * Starting points for the graph. No hidden refs: --all as before. Otherwise every ref except
+ * the hidden ones, plus HEAD only when it is detached (an attached HEAD is just its branch,
+ * which may itself be hidden). When everything is hidden git walks nothing.
+ */
+async function logStarts(repo, hide) {
+  if (!hide.length) return ['--all'];
+  const detached = await git(repo, ['symbolic-ref', '--quiet', 'HEAD']).then(() => false, () => true);
+  return [...hide.map((h) => `--exclude=${h}`), '--glob=refs/*', ...(detached ? ['HEAD'] : [])];
+}
+
+async function apiCommits(repo, limit, hide = []) {
   const fmt = ['%H', '%P', '%an', '%ae', '%aI', '%s'].join(US) + RS;
   const raw = await git(repo, [
-    'log', '--all', '--date-order',
+    'log', ...(await logStarts(repo, hide)), '--date-order',
     `--max-count=${limit}`, `--pretty=format:${fmt}`,
   ]).catch((e) => {
     if (/does not have any commits|unknown revision/.test(e.stderr || '')) return '';
@@ -1010,7 +1024,11 @@ function createHandler({ defaultRepo, token = null, allowedHosts = null }) {
       if (p === '/api/status') return sendJSON(res, 200, await apiStatus(repo));
       if (p === '/api/commits') {
         const limit = Math.min(Number(u.searchParams.get('limit')) || 300, 2000);
-        return sendJSON(res, 200, await apiCommits(repo, limit));
+        const hide = u.searchParams.getAll('hide');
+        if (hide.length > 1000 || hide.some((h) => !HIDE_RE.test(h))) {
+          throw new ApiError(400, 'BAD_HIDE', 'hide must be refnames like refs/heads/x or refs/heads/dir/*');
+        }
+        return sendJSON(res, 200, await apiCommits(repo, limit, hide));
       }
       if (p === '/api/commit') {
         return sendJSON(res, 200, await apiCommit(repo, u.searchParams.get('hash') || ''));
