@@ -385,3 +385,16 @@ body.resizing.row-resize, body.resizing.row-resize * { cursor: row-resize !impor
   background: none; border: 1px solid transparent; border-radius: 6px; color: var(--fg-dim); font-size: 14px; cursor: pointer;
 }
 .tab-new:hover { border-color: var(--line); background: var(--bg3); color: var(--fg); }
+
+/* Hide/show a ref or folder in the graph (eye toggle in the sidebar) */
+.reflist li .eye {
+  flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; margin-left: 2px; padding: 0; border: 0; border-radius: 4px;
+  background: none; color: var(--fg-dim); cursor: pointer; visibility: hidden;
+}
+.reflist li:hover .eye, .reflist li .eye:focus-visible, .reflist li .eye.off, .reflist li .eye.some { visibility: visible; }
+.reflist li .eye:hover { background: rgba(255,255,255,.1); color: var(--fg); }
+.reflist li .eye.some { opacity: .55; }
+.reflist li.hidden-ref > .label, .reflist li.hidden-ref > .dot, .reflist li.hidden-ref > .folder-icon,
+.reflist li.hidden-ref > .mini, .reflist li.hidden-ref > .ab { opacity: .4; }
+.reflist li.hidden-ref > .label { text-decoration: line-through; }

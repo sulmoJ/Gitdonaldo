@@ -48,6 +48,10 @@ jobs:
 
       - name: Build dmg (arm64 + x64)
         run: npm run dist
+        env:
+          # electron-builder skips signing on pull_request builds; the identity is ad-hoc ("-"),
+          # no secrets involved, and the verify step below needs the bundle signed.
+          CSC_FOR_PULL_REQUEST: 'true'
 
       - name: Verify app bundles
         run: |

@@ -160,3 +160,40 @@ test('UI has no inline scripts or inline style attributes (CSP compatible)', () 
     assert.doesNotMatch(fs.readFileSync(path.join(dir, f), 'utf8'), /style="/, f);
   }
 });
+
+test('/api/commits?hide= leaves hidden refs and folders out of the graph', async (t) => {
+  const repo = makeRepo();
+  const g = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { stdio: 'pipe' });
+  g('checkout', '-q', '-b', 'feature/a/deep');
+  g('commit', '-q', '--allow-empty', '-m', 'deep');
+  g('checkout', '-q', '-b', 'feature/b', 'main');
+  g('commit', '-q', '--allow-empty', '-m', 'b');
+  g('checkout', '-q', '-b', 'other', 'main');
+  g('commit', '-q', '--allow-empty', '-m', 'other');
+  const app = await start({ port: 0, defaultRepo: repo });
+  t.after(() => app.close());
+  const subjects = async (...hide) => {
+    const q = hide.map((h) => `&hide=${encodeURIComponent(h)}`).join('');
+    const r = await getJSON(`${app.url}/api/commits?limit=50${q}`);
+    assert.strictEqual(r.status, 200);
+    return r.body.map((c) => c.subject).sort();
+  };
+
+  assert.deepStrictEqual(await subjects(), ['b', 'deep', 'first', 'other', 'second']);
+  // A folder pattern covers nested folders too.
+  assert.deepStrictEqual(await subjects('refs/heads/feature/*'), ['first', 'other', 'second']);
+  // The checked-out branch can be hidden: an attached HEAD does not keep it in.
+  assert.deepStrictEqual(await subjects('refs/heads/other'), ['b', 'deep', 'first', 'second']);
+  // Commits shared with a visible branch stay.
+  assert.deepStrictEqual(await subjects('refs/heads/main', 'refs/heads/feature/b'), ['deep', 'first', 'other', 'second']);
+  // Everything hidden: nothing to walk.
+  assert.deepStrictEqual(await subjects('refs/heads/*'), []);
+  // A detached HEAD stays in.
+  g('checkout', '-q', '--detach', 'feature/b');
+  assert.deepStrictEqual(await subjects('refs/heads/*'), ['b', 'first', 'second']);
+
+  for (const bad of ['--output=/tmp/x', 'heads/main', 'refs/heads/a b', 'refs/*/x']) {
+    const r = await getJSON(`${app.url}/api/commits?hide=${encodeURIComponent(bad)}`);
+    assert.strictEqual(r.status, 400, bad);
+  }
+});

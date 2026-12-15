@@ -27,7 +27,10 @@ function apiUrl(ep, params = {}) {
   const u = new URL(ep, location.origin);
   const repo = activeTab().path;
   if (repo) u.searchParams.set('repo', repo);
-  for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
+  for (const [k, v] of Object.entries(params)) {
+    if (Array.isArray(v)) for (const x of v) u.searchParams.append(k, x);
+    else u.searchParams.set(k, v);
+  }
   return u;
 }
 function api(ep, params = {}) {
@@ -663,7 +666,7 @@ function refChip(ref) {
 
 function renderList(rows, graphWidth, refs) {
   const ul = $('commitList');
-  const rmap = refsByCommit(refs.filter(isListedRef));
+  const rmap = refsByCommit(visibleRefs(refs));
   ul.innerHTML = '';
   for (let i = 0; i < rows.length; i++) {
     const c = rows[i].commit;
@@ -738,6 +741,67 @@ function clearDetail() {
   $('detailEmpty').hidden = false;
 }
 
+// ---- hidden refs: branches/tags/folders left out of the graph --------------------------------
+
+// Per repo path: list of hidden patterns, each a full refname or a folder "refs/<kind>/<dir>/*".
+const HIDDEN_KEY = 'gitdonaldo.hiddenRefs';
+const hiddenStore = (() => {
+  try { return JSON.parse(localStorage.getItem(HIDDEN_KEY)) || {}; } catch { return {}; }
+})();
+const hiddenFor = (path) => (path && Array.isArray(hiddenStore[path]) ? hiddenStore[path] : []);
+const hiddenList = () => hiddenFor(activeTab().path);
+function saveHidden(list) {
+  const path = activeTab().path;
+  if (!path) return;
+  if (list.length) hiddenStore[path] = list; else delete hiddenStore[path];
+  try { localStorage.setItem(HIDDEN_KEY, JSON.stringify(hiddenStore)); } catch { /* storage unavailable */ }
+}
+const patternHides = (p, refname) => (p.endsWith('*') ? refname.startsWith(p.slice(0, -1)) : p === refname);
+const isHiddenRef = (r, list = hiddenList()) => list.some((p) => patternHides(p, r.refname));
+const visibleRefs = (refs) => refs.filter((r) => isListedRef(r) && !isHiddenRef(r));
+const REF_PREFIX = { local: 'refs/heads/', remote: 'refs/remotes/', tag: 'refs/tags/' };
+/** A target is a refname, or a folder prefix ending in "/" (e.g. "refs/heads/feature/"). */
+const inTarget = (t, refname) => (t.endsWith('/') ? refname.startsWith(t) : refname === t);
+
+function setRefsHidden(target, hide) {
+  // Drop patterns inside the target: the new rule (or its absence) replaces them.
+  let list = hiddenList().filter((p) => !inTarget(target, p.endsWith('*') ? p.slice(0, -1) : p));
+  if (hide) {
+    list.push(target.endsWith('/') ? target + '*' : target);
+  } else {
+    // A hidden parent folder still covers the target: spell that folder out ref by ref, minus the target.
+    for (const p of list.filter((x) => x.endsWith('*') && target.startsWith(x.slice(0, -1)))) {
+      list = list.filter((x) => x !== p);
+      for (const r of state.refs) {
+        if (isListedRef(r) && patternHides(p, r.refname) && !inTarget(target, r.refname)) list.push(r.refname);
+      }
+    }
+  }
+  saveHidden([...new Set(list)]);
+  if (state.focusRef && isHiddenRef({ refname: state.focusRef })) state.focusRef = null;
+  renderRefs(state.refs);
+  load();
+}
+
+const EYE_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M1 8s2.6-5 7-5 7 5 7 5-2.6 5-7 5-7-5-7-5z" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="8" cy="8" r="2.2" fill="currentColor"/></svg>';
+const EYE_OFF_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M1 8s2.6-5 7-5 7 5 7 5-2.6 5-7 5-7-5-7-5z" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M2.5 13.5l11-11" stroke="currentColor" stroke-width="1.4"/></svg>';
+
+/** Eye toggle for a sidebar row. hidden: true / false / 'some' (folder partly hidden). */
+function eyeButton(hidden, what, onToggle) {
+  const b = el('button', `eye${hidden === true ? ' off' : ''}${hidden === 'some' ? ' some' : ''}`);
+  b.type = 'button';
+  b.innerHTML = hidden === true ? EYE_OFF_SVG : EYE_SVG;
+  const label = hidden === true ? `${what} 그래프에 보이기` : `${what} 그래프에서 숨기기`;
+  b.title = label + (hidden === 'some' ? ' (일부 숨김)' : '');
+  b.setAttribute('aria-label', label);
+  b.setAttribute('aria-pressed', String(hidden === true));
+  b.draggable = false;
+  b.addEventListener('click', (e) => { e.stopPropagation(); onToggle(); });
+  b.addEventListener('dblclick', (e) => e.stopPropagation());
+  b.addEventListener('mousedown', (e) => e.stopPropagation());
+  return b;
+}
+
 // ---- sidebar -----------------------------------------------------------------------------
 
 // Expanded/collapsed state of sidebar sections and branch folders, kept per viewer.
@@ -791,9 +855,10 @@ function refTree(refs) {
     let node = root;
     for (let i = 0; i < parts.length - 1; i++) {
       const path = parts.slice(0, i + 1).join('/');
-      if (!node.dirs.has(parts[i])) node.dirs.set(parts[i], { name: parts[i], path, dirs: new Map(), leaves: [], count: 0, hasHead: false });
+      if (!node.dirs.has(parts[i])) node.dirs.set(parts[i], { name: parts[i], path, dirs: new Map(), leaves: [], refs: [], count: 0, hasHead: false });
       node = node.dirs.get(parts[i]);
       node.count++;
+      node.refs.push(r);
       if (r.isHead) node.hasHead = true;
     }
     node.leaves.push({ ref: r, name: parts[parts.length - 1] });
@@ -805,6 +870,8 @@ function refRow(r, name, depth) {
   const li = el('li', 'ref');
   li.style.paddingLeft = `${8 + depth * 14}px`;
   if (r.isHead) li.classList.add('head');
+  const hidden = isHiddenRef(r);
+  if (hidden) li.classList.add('hidden-ref');
   li.appendChild(el('span', `dot ${r.type === 'tag' ? 'tag' : (r.isHead ? 'head' : 'branch')}`));
   li.appendChild(el('span', 'label', name));
   if (r.isHead && state.aheadBehind && !state.aheadBehind.noUpstream) {
@@ -812,10 +879,12 @@ function refRow(r, name, depth) {
     if (ahead || behind) li.appendChild(el('span', 'ab', `${ahead ? '↑' + ahead : ''}${behind ? '↓' + behind : ''}`));
   }
   li.appendChild(el('span', 'mini', (r.target || r.oid).slice(0, 7)));
+  li.appendChild(eyeButton(hidden, r.short, () => setRefsHidden(r.refname, !hidden)));
   li.title = r.refname + (r.upstream ? ` → ${r.upstream}` : '') + '\n더블클릭: 체크아웃 · 우클릭: 메뉴 · 드래그: 다른 ref에 놓아 머지/리베이스';
   makeRefDraggable(li, r);
   li.addEventListener('click', () => {
     const target = r.target || r.oid;
+    if (isHiddenRef(r)) { toast(`${r.short}은(는) 숨긴 ref입니다. 눈 아이콘으로 다시 보이게 할 수 있습니다.`, 'warn'); return; }
     const row = document.querySelector(`#commitList li[data-hash="${target}"]`);
     if (!row) { toast(`${r.short}의 커밋은 불러온 ${state.commits.length}개 밖에 있습니다.`, 'warn'); return; }
     toggleFocus(r);
@@ -840,7 +909,11 @@ function renderTree(ul, node, type, depth) {
     li.appendChild(el('span', 'folder-icon', open ? '📂' : '📁'));
     li.appendChild(el('span', 'label', d.name));
     li.appendChild(el('span', 'mini', String(d.count)));
-    li.title = `${d.path}/ — ${d.count}개`;
+    const nHidden = d.refs.filter((r) => isHiddenRef(r)).length;
+    const hidden = nHidden === d.refs.length ? true : (nHidden ? 'some' : false);
+    if (hidden === true) li.classList.add('hidden-ref');
+    li.appendChild(eyeButton(hidden, `${d.path}/`, () => setRefsHidden(`${REF_PREFIX[type]}${d.path}/`, hidden !== true)));
+    li.title = `${d.path}/ — ${d.count}개` + (nHidden ? ` (숨김 ${nHidden}개)` : '');
     const toggle = () => { setOpen(key, !isOpen(key, d.hasHead)); renderRefs(state.refs); };
     li.addEventListener('click', toggle);
     springOpen(li, () => { if (!isOpen(key, d.hasHead)) toggle(); });
@@ -1213,6 +1286,11 @@ document.addEventListener('keydown', (e) => {
 
 // ---- load --------------------------------------------------------------------------------
 
+function hiddenNote(refs) {
+  const n = refs.filter((r) => isListedRef(r) && isHiddenRef(r)).length;
+  return n ? ` · <span class="hint" title="사이드바의 눈 아이콘으로 다시 보이게 할 수 있습니다">ref ${n}개 숨김</span>` : '';
+}
+
 let loadSeq = 0;
 /** restore: re-apply the active tab's saved selection and scroll position (tab switch). */
 async function load({ restore = false } = {}) {
@@ -1229,24 +1307,25 @@ async function load({ restore = false } = {}) {
   }
   try {
     const [repo, refs, commits, status, aheadBehind, opState, stashes] = await Promise.all([
-      api('/api/repo'), api('/api/refs'), api('/api/commits', { limit: 400 }), api('/api/status'),
+      api('/api/repo'), api('/api/refs'), api('/api/commits', { limit: 400, hide: hiddenList() }), api('/api/status'),
       api('/api/ahead-behind'), api('/api/op-state'), api('/api/stashes'),
     ]);
     if (seq !== loadSeq) return; // another tab (or a newer reload) took over meanwhile
     if (repo.error) throw new Error(repo.error);
+    if (commits.error) throw new Error(commits.error);
     Object.assign(tab, { path: repo.path, name: repo.name, dirty: status.count || 0, error: false, blank: false });
     if (dedupeActiveTab()) return;
     const repoChanged = !state.repo || state.repo.path !== repo.path;
     Object.assign(state, { repo, refs, commits, status, aheadBehind, opState, stashes });
 
-    $('repoinfo').innerHTML = `<b>${escapeHtml(repo.name)}</b> · on <b>${escapeHtml(repo.currentBranch)}</b> · ${commits.length} commits loaded`;
+    $('repoinfo').innerHTML = `<b>${escapeHtml(repo.name)}</b> · on <b>${escapeHtml(repo.currentBranch)}</b> · ${commits.length} commits loaded${hiddenNote(refs)}`;
     $('repoInput').value = repo.path;
 
     renderStatusSummary(status);
     const { rows, laneCount } = layout(commits);
-    const refHashes = new Set(refs.filter(isListedRef).map((r) => r.target || r.oid));
+    const refHashes = new Set(visibleRefs(refs).map((r) => r.target || r.oid));
     state.graph = { rows, laneCount, refHashes };
-    if (state.focusRef && !refs.some((r) => r.refname === state.focusRef)) state.focusRef = null;
+    if (state.focusRef && !visibleRefs(refs).some((r) => r.refname === state.focusRef)) state.focusRef = null;
     const gw = drawGraph(rows, laneCount, refHashes, focusSet());
     renderList(rows, gw, refs);
     renderRefs(refs);
