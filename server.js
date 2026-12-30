@@ -332,11 +332,14 @@ async function apiDiff(repo, q) {
   } else if (untracked) {
     // --no-index reads any file on disk, so only accept paths git itself lists as untracked here.
     const listed = await git(repo, [lit, 'ls-files', '--others', '--exclude-standard', '-z', '--', file]).catch(() => '');
-    if (!listed.split('\0').includes(file)) throw badRequest('not an untracked file');
+    // Not listed is no error: the file may have been deleted or staged since the client read the status.
+    if (!listed.split('\0').includes(file)) return { patch: '', truncated: false, gone: true };
     patch = file.endsWith('/') ? '' : await git(repo, ['diff', '--no-index', ...opts, '--', '/dev/null', file]).catch((e) => {
       if (e.exitCode === 1) return e.stdout; // 1 = files differ
+      if (!fs.existsSync(path.join(repo, file))) return null; // deleted after ls-files
       throw e;
     });
+    if (patch === null) return { patch: '', truncated: false, gone: true };
   } else {
     patch = await git(repo, [lit, 'diff', ...opts, ...(q.get('staged') === '1' ? ['--cached'] : []), ...paths]);
   }

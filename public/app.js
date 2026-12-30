@@ -848,6 +848,7 @@ const AUTO_OPEN = 8; // files expanded at first; the rest load their diff when o
 function renderPatch(box, d) {
   box.innerHTML = '';
   if (d.error) { box.appendChild(el('div', 'error', d.error)); return; }
+  if (d.gone) { box.appendChild(el('div', 'diff-note', '파일이 그 사이 바뀌었습니다. 새로고침하세요.')); return; }
   const lines = d.patch.split('\n');
   if (lines[lines.length - 1] === '') lines.pop();
   const first = lines.findIndex((l) => l.startsWith('@@'));

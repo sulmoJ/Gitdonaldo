@@ -217,7 +217,7 @@ upstream이 없으면 `{ "ahead": 0, "behind": 0, "noUpstream": true }`. 명령:
 | `path` | 필수. 레포 최상위 기준 경로 |
 | `orig` | 이름 변경의 원래 경로 |
 | `staged=1` | HEAD → 인덱스 |
-| `untracked=1` | 새 파일. git이 이 레포의 추적 안 하는 파일로 나열하는 경로만 허용(그 밖은 400) |
+| `untracked=1` | 새 파일. git이 이 레포의 추적 안 하는 파일로 나열하는 경로만 읽는다. 그 밖(그 사이 지워졌거나 스테이징된 파일 포함)은 빈 `patch`와 `gone: true` |
 | `stash=<해시>` | 그 stash의 변경. 새 파일 부분은 `untracked=1`과 함께 |
 | (없음) | 인덱스 → 작업 트리 |
 

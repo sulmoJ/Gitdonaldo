@@ -515,8 +515,11 @@ test('/api/diff: staged, unstaged, untracked and stash patches; no files outside
   assert.match((await diff({ path: 'a.txt' })).body.patch, /-staged\n\+worktree/);
   assert.match((await diff({ path: '한글 *.txt', untracked: 1 })).body.patch, /\+new/);
   const outside = path.join(tmp('gd-out-'), 'secret'); fs.writeFileSync(outside, 'secret\n');
-  for (const p of [outside, path.relative(r.dir, outside), '.git/config', 'a.txt']) {
-    assert.strictEqual((await diff({ path: p, untracked: 1 })).status, 400, p);
+  // Also what a file deleted since the last status gets: nothing is read, and it is not an error.
+  for (const p of [outside, path.relative(r.dir, outside), '.git/config', 'a.txt', 'deleted.txt']) {
+    const res = await diff({ path: p, untracked: 1 });
+    assert.strictEqual(res.status, 200, p);
+    assert.deepStrictEqual(res.body, { patch: '', truncated: false, gone: true }, p);
   }
   r.g('reset', '-q');
   const { hash } = (await post('/api/stash')).body.snapshot.stashes[0];
