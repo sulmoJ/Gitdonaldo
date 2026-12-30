@@ -84,7 +84,7 @@ body {
 #graphpane { overflow: hidden; display: flex; flex-direction: column; min-width: 0; }
 #graphScroll { position: relative; overflow: auto; width: 100%; flex: 1 1 auto; min-height: 0; container-type: inline-size; }
 #graph { position: absolute; top: 0; left: var(--refcol-w, 168px); pointer-events: none; z-index: 1; }
-#commitList { list-style: none; margin: 0; padding: 0; position: relative; }
+#commitList { list-style: none; margin: 0; padding: 0 0 44px; position: relative; } /* bottom room: the last row can scroll clear of .focus-bar */
 #commitList li {
   height: var(--row-h); display: flex; align-items: center; cursor: pointer;
   padding-right: 14px; border-bottom: 1px solid rgba(255,255,255,.015);
@@ -344,10 +344,16 @@ body.resizing.row-resize, body.resizing.row-resize * { cursor: row-resize !impor
 #commitList li.dim:hover > .c-hash, #commitList li.dim:hover .c-refs { opacity: .75; }
 .c-chip.focused { box-shadow: 0 0 0 2px var(--accent); }
 .reflist li.focused { background: rgba(70,166,255,.16); box-shadow: inset 2px 0 0 var(--accent); }
+/* Floats over the bottom right of the graph and takes no layout space (margins cancel the height): if showing it
+   moved the rows or covered a chip, the second click of a double-click would miss the chip. */
 .focus-bar {
-  flex: 0 0 auto; display: flex; align-items: center; gap: 8px; padding: 4px 10px 4px 12px; font-size: 12px;
-  background: rgba(70,166,255,.10); border-bottom: 1px solid rgba(70,166,255,.35); color: #b9d9ff;
+  flex: 0 0 auto; align-self: flex-end; position: relative; z-index: 6; box-sizing: border-box;
+  height: 30px; margin: -40px 18px 10px; max-width: calc(100% - 36px);
+  display: flex; align-items: center; gap: 8px; padding: 0 4px 0 12px; font-size: 12px; pointer-events: none;
+  background: var(--bg2); border: 1px solid rgba(70,166,255,.45); border-radius: 8px; color: #b9d9ff;
+  box-shadow: 0 6px 18px rgba(0,0,0,.4);
 }
+.focus-bar .btn { pointer-events: auto; }
 .focus-bar #focusText { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .focus-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex: 0 0 auto; }
 
