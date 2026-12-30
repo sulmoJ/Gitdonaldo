@@ -5,6 +5,7 @@ const http = require('http');
 const crypto = require('crypto');
 const { execFile } = require('child_process');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { URL } = require('url');
 
@@ -158,11 +159,19 @@ const HIDE_RE = /^refs\/[^\s*?[\\~^:]+\*?$/;
  * Starting points for the graph. No hidden refs: --all as before. Otherwise every ref except
  * the hidden ones, plus HEAD only when it is detached (an attached HEAD is just its branch,
  * which may itself be hidden). When everything is hidden git walks nothing.
+ * refs/stash is always left out: the client draws stashes itself, on top of their base commit,
+ * so those base commits are starting points too.
  */
 async function logStarts(repo, hide) {
-  if (!hide.length) return ['--all'];
+  const bases = [...new Set((await apiStashes(repo)).map((s) => s.base))];
+  if (!hide.length) return ['--exclude=refs/stash', '--all', ...bases];
   const detached = await git(repo, ['symbolic-ref', '--quiet', 'HEAD']).then(() => false, () => true);
-  return [...hide.map((h) => `--exclude=${h}`), '--glob=refs/*', ...(detached ? ['HEAD'] : [])];
+  // A base on a hidden branch stays hidden with it; one that no ref reaches (amended or rebased
+  // away, branch deleted) can only be shown by naming it.
+  const orphans = bases.length
+    ? new Set((await git(repo, ['rev-list', ...bases, '--not', '--exclude=refs/stash', '--all'])).split('\n')) : new Set();
+  return ['--exclude=refs/stash', ...hide.map((h) => `--exclude=${h}`), '--glob=refs/*',
+    ...(detached ? ['HEAD'] : []), ...bases.filter((b) => orphans.has(b))];
 }
 
 async function apiCommits(repo, limit, hide = []) {
@@ -262,11 +271,77 @@ async function apiOpState(repo) {
 }
 
 async function apiStashes(repo) {
-  const raw = await git(repo, ['stash', 'list', `--format=%gd${US}%H${US}%gs${US}%cI`]).catch(() => '');
+  const raw = await git(repo, ['stash', 'list', `--format=%H${US}%gs${US}%cI${US}%P`]).catch(() => '');
   return raw.split('\n').filter(Boolean).map((line, index) => {
-    const [ref, hash, message, date] = line.split(US);
-    return { index, ref, hash, message, date };
+    const [hash, message, date, parents] = line.split(US);
+    // Parents of a stash commit: base (HEAD at stash time), index, and untracked files if any.
+    const [base, , untracked = null] = parents.split(' ');
+    return { index, ref: `stash@{${index}}`, hash, message, date, base, untracked };
   });
+}
+
+async function stashByHash(repo, hash) {
+  const entry = (await apiStashes(repo)).find((s) => s.hash === hash);
+  if (!entry) throw badRequest('no such stash');
+  return entry;
+}
+
+function parseNameStatusZ(raw, extra) {
+  const parts = raw.split('\0');
+  const files = [];
+  for (let i = 0; i + 1 < parts.length;) {
+    const code = parts[i++][0];
+    const file = { code, path: parts[i++], ...extra };
+    if (code === 'R' || code === 'C') { file.origPath = file.path; file.path = parts[i++]; }
+    files.push(file);
+  }
+  return files;
+}
+
+/** Files a stash changes relative to its base commit, plus the untracked files it holds. */
+async function apiStashFiles(repo, hash) {
+  const s = await stashByHash(repo, hash);
+  const [tracked, untracked] = await Promise.all([
+    git(repo, ['diff-tree', '-r', '-z', '-M', '--name-status', s.base, s.hash]),
+    s.untracked ? git(repo, ['diff-tree', '-r', '-z', '--root', '--no-commit-id', '--name-status', s.untracked]) : '',
+  ]);
+  return { ...s, files: [...parseNameStatusZ(tracked, { untracked: false }), ...parseNameStatusZ(untracked, { untracked: true })] };
+}
+
+const MAX_PATCH = 300 * 1000;
+
+/**
+ * Patch of one file. Query: path, orig (old path of a rename) and one source:
+ * stash=<hash> (with untracked=1 for files from its untracked part), staged=1 (HEAD → index),
+ * untracked=1 (new file), otherwise index → work tree.
+ */
+async function apiDiff(repo, q) {
+  const file = str(q.get('path'), 'path');
+  const orig = str(q.get('orig'), 'orig', { required: false });
+  const paths = ['--', ...(orig ? [orig] : []), file];
+  const opts = ['-p', '-M', '--no-color', '--no-ext-diff', '--no-textconv'];
+  const lit = '--literal-pathspecs';
+  const untracked = q.get('untracked') === '1';
+  let patch;
+  if (q.get('stash')) {
+    const s = await stashByHash(repo, q.get('stash'));
+    if (untracked && !s.untracked) throw badRequest('stash has no untracked files');
+    patch = await git(repo, untracked
+      ? [lit, 'diff-tree', '-r', '--root', '--no-commit-id', ...opts, s.untracked, ...paths]
+      : [lit, 'diff-tree', '-r', ...opts, s.base, s.hash, ...paths]);
+  } else if (untracked) {
+    // --no-index reads any file on disk, so only accept paths git itself lists as untracked here.
+    const listed = await git(repo, [lit, 'ls-files', '--others', '--exclude-standard', '-z', '--', file]).catch(() => '');
+    if (!listed.split('\0').includes(file)) throw badRequest('not an untracked file');
+    patch = file.endsWith('/') ? '' : await git(repo, ['diff', '--no-index', ...opts, '--', '/dev/null', file]).catch((e) => {
+      if (e.exitCode === 1) return e.stdout; // 1 = files differ
+      throw e;
+    });
+  } else {
+    patch = await git(repo, [lit, 'diff', ...opts, ...(q.get('staged') === '1' ? ['--cached'] : []), ...paths]);
+  }
+  const truncated = patch.length > MAX_PATCH;
+  return { patch: truncated ? patch.slice(0, patch.lastIndexOf('\n', MAX_PATCH) + 1) : patch, truncated };
 }
 
 async function apiRemotes(repo) {
@@ -381,9 +456,13 @@ async function refExists(repo, refname) {
   return git(repo, ['show-ref', '--verify', '--quiet', refname]).then(() => true, () => false);
 }
 
-function stashRef(index) {
+/** The stash named by `hash` (stable) or `index` (shifts whenever a stash is added or dropped). */
+async function findStash(repo, { index, hash }) {
+  if (hash != null) return stashByHash(repo, hash);
   if (!Number.isInteger(index) || index < 0 || index > 100000) throw badRequest('invalid stash index');
-  return `stash@{${index}}`;
+  const entry = (await apiStashes(repo))[index];
+  if (!entry) throw badRequest(`no such stash: stash@{${index}}`);
+  return entry;
 }
 
 /** Block operations that need a clean tree (checkout, merge, revert, cherry-pick). Untracked files are allowed. */
@@ -765,37 +844,83 @@ async function opTagDelete(ctx) {
   return { name };
 }
 
+/**
+ * Stash the changes. When only part of them is staged, just the staged part goes in and the rest
+ * stays in the work tree; when everything is staged or nothing is, all of it goes in, new files too.
+ */
 async function opStashPush(repo, body) {
+  const message = (str(body.message, 'message', { required: false, max: 1000 }) || '').replace(/\s*\n\s*/g, ' ').trim();
   const st = await apiStatus(repo);
-  const includeUntracked = Boolean(body.includeUntracked);
-  if (!st.files.some((f) => includeUntracked || !f.untracked)) {
-    throw new ApiError(422, 'PRECHECK_FAILED', 'stash 할 변경이 없습니다.');
+  if (!st.count) throw new ApiError(422, 'PRECHECK_FAILED', 'stash 할 변경이 없습니다.');
+  await requireNoOp(repo); // stashing resets the index, which would silently drop a merge in progress
+  if (st.files.some((f) => f.conflicted)) throw new ApiError(422, 'PRECHECK_FAILED', '충돌이 해결되지 않은 파일이 있어 stash 할 수 없습니다.');
+  const head = (await git(repo, ['rev-parse', '--verify', '--quiet', 'HEAD']).catch(() => '')).trim();
+  if (!head) throw new ApiError(422, 'PRECHECK_FAILED', '첫 커밋을 만들기 전에는 stash 할 수 없습니다.');
+
+  const staged = st.files.filter((f) => f.staged);
+  if (staged.length && st.files.some((f) => f.unstaged)) {
+    await stashStaged(repo, head, message);
+    return { mode: 'staged', count: staged.length };
   }
-  const args = ['stash', 'push', '-q'];
-  if (includeUntracked) args.push('--include-untracked');
-  const message = str(body.message, 'message', { required: false, max: 1000 });
-  if (message) args.push('-m', message.replace(/\n/g, ' '));
-  await git(repo, args).catch((e) => { throw gitFailure(e, 'stash에 실패했습니다.'); });
+  await git(repo, ['stash', 'push', '-q', '--include-untracked', ...(message ? ['-m', message] : [])])
+    .catch((e) => { throw gitFailure(e, 'stash에 실패했습니다.'); });
+  return { mode: 'all', count: st.count };
+}
+
+/**
+ * Like `git stash push --staged`, which needs git 2.35, breaks on binary files in many versions,
+ * and leaves a stray stash behind when a partly staged file cannot be split. Here the split is
+ * checked before anything changes.
+ */
+async function stashStaged(repo, head, message) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitdonaldo-'));
+  try {
+    // Through a file, not stdout: contents may not be UTF-8.
+    const patch = path.join(dir, 'staged.patch');
+    await git(repo, ['diff-index', '--cached', '-p', '--binary', '--full-index', '--no-renames', '--no-ext-diff', '--no-textconv', `--output=${patch}`, head]);
+    const undo = ['apply', '-R', '--whitespace=nowarn'];
+    await git(repo, [...undo, '--check', patch]).catch((e) => {
+      throw new ApiError(409, 'PRECHECK_FAILED',
+        '스테이징한 변경과 스테이징하지 않은 변경이 같은 부분에서 겹쳐 따로 stash 할 수 없습니다. 해당 파일을 모두 스테이징하거나 모두 내린 뒤 다시 시도하세요.', { stderr: e.stderr });
+    });
+
+    const branch = (await currentBranchName(repo)) || '(no branch)';
+    const at = `${branch}: ${(await git(repo, ['log', '-1', '--format=%h %s', head])).trim()}`;
+    const msg = message ? `On ${branch}: ${message}` : `WIP on ${at}`;
+    // git stash works without a configured identity; commit-tree does not.
+    const ident = await git(repo, ['var', 'GIT_COMMITTER_IDENT']).then(() => [], () => ['-c', 'user.name=git stash', '-c', 'user.email=git@stash']);
+    const tree = (await git(repo, ['write-tree'])).trim();
+    const commit = async (m, ...parents) => (await git(repo, [...ident, 'commit-tree', tree, ...parents.flatMap((p) => ['-p', p]), '-m', m])).trim();
+    const stash = await commit(msg, head, await commit(`index on ${at}`, head));
+    await git(repo, [...ident, 'stash', 'store', '-q', '-m', msg, stash]);
+    try {
+      await git(repo, [...undo, patch]);
+    } catch (e) {
+      await git(repo, ['stash', 'drop', '-q']).catch(() => {}); // work tree untouched: take the stash back
+      throw e;
+    }
+    await git(repo, ['reset', '-q']);
+  } catch (e) {
+    throw gitFailure(e, 'stash에 실패했습니다.');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 async function opStashApply(repo, body, pop) {
-  const ref = stashRef(body.index);
-  if (!(await git(repo, ['rev-parse', '--verify', '--quiet', ref]).catch(() => '')).trim()) throw badRequest(`no such stash: ${ref}`);
-  await runMayConflict(repo, ['stash', pop ? 'pop' : 'apply', '-q', ref], pop ? 'stash pop' : 'stash apply');
+  const { ref } = await findStash(repo, body);
+  await runMayConflict(repo, ['stash', pop ? 'pop' : 'apply', ref], pop ? 'stash pop' : 'stash apply');
 }
 
 async function opStashDrop(ctx) {
   const { repo, body } = ctx;
-  const ref = stashRef(body.index);
-  const list = await apiStashes(repo);
-  const entry = list[body.index];
-  if (!entry) throw badRequest(`no such stash: ${ref}`);
-  await requireConfirm(ctx, 'stash-drop', { index: body.index, hash: entry.hash }, {
-    title: `${ref} 삭제`,
+  const entry = await findStash(repo, body);
+  await requireConfirm(ctx, 'stash-drop', { hash: entry.hash }, {
+    title: `${entry.ref} 삭제`,
     message: `"${entry.message}" stash를 삭제합니다. 되돌릴 수 없습니다.`,
     action: '삭제',
   });
-  await git(repo, ['stash', 'drop', '-q', ref]);
+  await git(repo, ['stash', 'drop', '-q', entry.ref]);
 }
 
 async function remoteName(repo, v) {
@@ -1036,6 +1161,8 @@ function createHandler({ defaultRepo, token = null, allowedHosts = null }) {
       if (p === '/api/ahead-behind') return sendJSON(res, 200, await apiAheadBehind(repo));
       if (p === '/api/op-state') return sendJSON(res, 200, await apiOpState(repo));
       if (p === '/api/stashes') return sendJSON(res, 200, await apiStashes(repo));
+      if (p === '/api/stash-files') return sendJSON(res, 200, await apiStashFiles(repo, u.searchParams.get('hash') || ''));
+      if (p === '/api/diff') return sendJSON(res, 200, await apiDiff(await toplevel(repo), u.searchParams));
       if (p === '/api/remotes') return sendJSON(res, 200, await apiRemotes(repo));
       if (p === '/api/snapshot') return sendJSON(res, 200, await snapshot(repo));
       return sendJSON(res, 404, { error: 'unknown endpoint', code: 'NOT_FOUND' });

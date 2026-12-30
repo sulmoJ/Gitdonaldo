@@ -74,6 +74,7 @@ await app.close();
 | `GET /api/commit?hash=…` | 커밋 상세 + 파일 stat |
 | `GET /api/ahead-behind` | upstream 대비 ahead/behind |
 | `GET /api/op-state` | 진행 중인 merge/revert/cherry-pick/rebase와 충돌 파일 |
+| `GET /api/diff?path=…` · `/api/stash-files?hash=…` | 파일 하나의 diff(작업 트리·인덱스·stash) · stash의 파일 목록 |
 | `GET /api/stashes` · `/api/remotes` · `/api/snapshot` | stash 목록 · 원격 목록 · 상태 묶음 |
 
 쓰기는 `POST` + `content-type: application/json`이다.

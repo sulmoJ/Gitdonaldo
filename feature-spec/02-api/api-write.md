@@ -90,9 +90,9 @@
 | `POST /api/cherry-pick` | `{ hash, mainline? }` | — | `{ hash }` |
 | `POST /api/tag` | `{ name, target?, message? }` | — | `{ name, annotated }` |
 | `POST /api/tag/delete` | `{ name }` | 2단계 | `{ name }` |
-| `POST /api/stash` | `{ message?, includeUntracked? }` | — | `{}` |
-| `POST /api/stash/apply` · `/pop` | `{ index }` | — | `{}` |
-| `POST /api/stash/drop` | `{ index }` | 2단계 | `{}` |
+| `POST /api/stash` | `{ message? }` | — | `{ mode: "staged"\|"all", count }` |
+| `POST /api/stash/apply` · `/pop` | `{ hash }` 또는 `{ index }` | — | `{}` |
+| `POST /api/stash/drop` | `{ hash }` 또는 `{ index }` | 2단계 | `{}` |
 | `POST /api/fetch` | `{ remote? , all? }` | — | `{}` |
 | `POST /api/pull` | `{ ffOnly? }` | — | `{}` |
 | `POST /api/push` | `{ remote?, force?: "lease"\|"force" }` | force만 2단계(high) | `{ remote, branch, setUpstream, force }` |
@@ -118,7 +118,12 @@
 - **reset**: `git reset -q --<mode> <target>`. hard는 사라질 변경 목록을 `confirm.details`로 보여준다.
 - **revert / cherry-pick**: 깨끗한 작업 트리 필요. 머지 커밋이면 `-m <mainline>`(기본 1). 충돌 시 409 `CONFLICT`.
 - **tag**: `message`가 있으면 주석 태그(`git tag -a -F -`), 없으면 경량 태그.
-- **stash**: 변경이 없으면 422. `includeUntracked`면 `--include-untracked`. apply/pop 충돌은 409 `CONFLICT`.
+- **stash**: 범위는 스테이징 상태로 정한다. apply/pop은 현재 체크아웃된 작업 트리에 적용하며 충돌은 409 `CONFLICT`(pop이어도 stash는 남는다).
+  - 일부만 스테이징된 상태(스테이징된 변경과 안 된 변경이 모두 있음) → 스테이징된 변경만(`mode: "staged"`). 나머지는 작업 트리에 남는다.
+  - 전부 스테이징됐거나 하나도 안 된 상태 → 새 파일까지 모두(`mode: "all"`, `git stash push --include-untracked`).
+  - `mode: "staged"`는 `git stash push --staged` 대신 `write-tree`·`commit-tree`·`stash store`로 직접 만든다. 바이너리 파일과 구버전 git을 지원하고, 한 파일 안에서 두 변경이 겹쳐 나눌 수 없으면 아무것도 바꾸지 않고 409 `PRECHECK_FAILED`를 준다.
+  - 변경 없음·미해결 충돌·첫 커밋 전이면 422, merge 등 작업 진행 중이면 409 `OP_IN_PROGRESS`.
+  - `index`는 stash가 늘거나 줄면 밀리므로 UI는 `hash`를 보낸다.
 - **fetch**: `git fetch --prune <remote|--all>`. 원격 기본값은 `origin`(없으면 첫 원격).
 - **pull**: upstream 필요(없으면 422 `NO_UPSTREAM`). `git pull --no-rebase --no-edit`(또는 `--ff-only`). 충돌 시 409.
 - **push**: detached HEAD면 422. upstream이 없으면 `--set-upstream <remote> HEAD:refs/heads/<branch>`.
