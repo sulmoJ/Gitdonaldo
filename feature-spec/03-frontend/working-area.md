@@ -40,4 +40,4 @@
 - amend(`#amendChk`): 켤 때 메시지가 비어 있으면 HEAD 커밋 메시지를 채운다.
 - Commit 버튼 문구: `Commit (스테이징 수)`, merge 진행 중이면 `Commit (머지 완료)`.
 - 사전 검사 실패(422)는 서버 메시지를 토스트로 보여준다. 성공하면 메시지·amend를 비우고 전체를 다시 읽는다.
-- Stash…: 메시지와 "추적하지 않는 새 파일도 포함"(기본 켬)을 묻는 다이얼로그 → `POST /api/stash`.
+- Stash…: 무엇이 stash되는지(스테이징한 변경만 / 모두)와 대상 파일을 보여주고 메시지를 묻는 다이얼로그 → `POST /api/stash`. 범위 규칙은 [api-write](../02-api/api-write.md#동작-세부).

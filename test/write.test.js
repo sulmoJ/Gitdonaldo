@@ -408,7 +408,7 @@ test('stash: push, list, apply, pop, two-step drop', async (t) => {
   assert.strictEqual(p1.status, 200, JSON.stringify(p1.body));
   assert.strictEqual(r.read('a.txt'), 'one\n');
   r.write('u.txt', 'untracked');
-  await post('/api/stash', { message: 'second', includeUntracked: true });
+  await post('/api/stash', { message: 'second' });
   assert.ok(!fs.existsSync(path.join(r.dir, 'u.txt')));
 
   const list = (await get('/api/stashes')).body;
@@ -423,6 +423,110 @@ test('stash: push, list, apply, pop, two-step drop', async (t) => {
   const drop = await confirmed('/api/stash/drop', { index: 0 });
   assert.strictEqual(drop.status, 200);
   assert.strictEqual(drop.body.snapshot.stashes.length, 0);
+});
+
+test('stash: partly staged stashes only the staged part, otherwise everything', async (t) => {
+  const r = makeRepo();
+  const { post, get } = await serve(t, r.dir);
+  const bin = Buffer.from([0, 1, 2, 255, 254, 0, 10, 200]);
+  const latin1 = Buffer.from('caf\xe9\n', 'latin1');
+  r.write('bin', bin); r.write('l1.txt', latin1); r.write('mm.txt', '1\n2\n3\n4\n5\n6\n7\n8\n9\n');
+  r.g('add', '.'); r.g('commit', '-q', '-m', 'files');
+
+  // Staged: binary, non-UTF-8, new file, deletion, first line of mm.txt. Unstaged: last line of mm.txt, new file.
+  r.write('bin', Buffer.concat([bin, bin])); r.write('l1.txt', Buffer.concat([latin1, latin1]));
+  r.write('added.txt', 'added\n'); fs.unlinkSync(path.join(r.dir, 'a.txt'));
+  r.write('mm.txt', 'ONE\n2\n3\n4\n5\n6\n7\n8\n9\n');
+  r.g('add', '-A');
+  r.write('mm.txt', 'ONE\n2\n3\n4\n5\n6\n7\n8\nNINE\n');
+  r.write('new.txt', 'new\n');
+  const some = await post('/api/stash', { message: 'part' });
+  assert.strictEqual(some.status, 200, JSON.stringify(some.body));
+  assert.deepStrictEqual(some.body.result, { mode: 'staged', count: 5 });
+  assert.deepStrictEqual(some.body.snapshot.status.files.map((f) => f.xy + f.path).sort(), [' Mmm.txt', '??new.txt']);
+  assert.strictEqual(r.read('mm.txt'), '1\n2\n3\n4\n5\n6\n7\n8\nNINE\n');
+  assert.strictEqual(some.body.snapshot.stashes[0].message, 'On main: part');
+  const files = (await get(`/api/stash-files?hash=${some.body.snapshot.stashes[0].hash}`)).body.files;
+  assert.deepStrictEqual(files.map((f) => f.code + f.path).sort(), ['Aadded.txt', 'Da.txt', 'Mbin', 'Ml1.txt', 'Mmm.txt']);
+
+  // Nothing staged: everything goes, new files included.
+  const all = await post('/api/stash');
+  assert.deepStrictEqual(all.body.result, { mode: 'all', count: 2 });
+  assert.strictEqual(all.body.snapshot.status.count, 0);
+
+  // By hash: index 1 by now. The staged part comes back byte for byte.
+  assert.strictEqual((await post('/api/stash/pop', { hash: some.body.snapshot.stashes[0].hash })).status, 200);
+  assert.deepStrictEqual(fs.readFileSync(path.join(r.dir, 'bin')), Buffer.concat([bin, bin]));
+  assert.deepStrictEqual(fs.readFileSync(path.join(r.dir, 'l1.txt')), Buffer.concat([latin1, latin1]));
+  assert.ok(!fs.existsSync(path.join(r.dir, 'a.txt')));
+  assert.strictEqual((await get('/api/stashes')).body.length, 1);
+
+  // Everything staged: everything goes.
+  r.g('add', '-A');
+  assert.strictEqual((await post('/api/stash')).body.result.mode, 'all');
+  assert.strictEqual(r.g('status', '--porcelain'), '');
+});
+
+test('stash: overlapping staged/unstaged edits are refused without changing anything', async (t) => {
+  const r = makeRepo();
+  const { post } = await serve(t, r.dir);
+  r.write('a.txt', 'staged\n'); r.g('add', '.'); r.write('a.txt', 'worktree\n');
+  const res = await post('/api/stash');
+  assert.strictEqual(res.status, 409);
+  assert.strictEqual(r.g('stash', 'list'), '');
+  assert.strictEqual(r.g('status', '--porcelain'), 'MM a.txt\n');
+  assert.strictEqual(r.read('a.txt'), 'worktree\n');
+});
+
+test('stash pop that conflicts reports CONFLICT and keeps the stash', async (t) => {
+  const r = makeRepo();
+  const { post } = await serve(t, r.dir);
+  r.write('a.txt', 'stashed\n'); await post('/api/stash');
+  r.write('a.txt', 'other\n'); r.g('commit', '-qam', 'other');
+  const res = await post('/api/stash/pop', { index: 0 });
+  assert.strictEqual(res.body.code, 'CONFLICT', JSON.stringify(res.body));
+  assert.strictEqual(res.body.snapshot.stashes.length, 1);
+});
+
+test('graph keeps stash bases, never the stash commits themselves', async (t) => {
+  const r = makeRepo();
+  const { post, get } = await serve(t, r.dir);
+  const subjects = async (q = '') => (await get(`/api/commits?limit=50${q}`)).body.map((c) => c.subject).sort();
+  r.g('checkout', '-q', '-b', 'side');
+  r.write('a.txt', 'side\n'); r.g('commit', '-qam', 'on side');
+  const base = r.g('rev-parse', 'HEAD').trim();
+  r.write('a.txt', 'wip\n');
+  assert.strictEqual((await post('/api/stash')).body.snapshot.stashes[0].base, base);
+  await post('/api/checkout', { ref: 'main' });
+  assert.deepStrictEqual(await subjects(), ['first', 'on side']);
+  assert.deepStrictEqual(await subjects('&hide=refs/heads/side'), ['first'], 'hidden together with its branch');
+  r.g('branch', '-D', 'side');
+  assert.deepStrictEqual(await subjects(), ['first', 'on side'], 'base outlives its branch');
+  assert.deepStrictEqual(await subjects('&hide=refs/heads/nope'), ['first', 'on side']);
+});
+
+test('/api/diff: staged, unstaged, untracked and stash patches; no files outside the repo', async (t) => {
+  const r = makeRepo();
+  const { post, get } = await serve(t, r.dir);
+  const diff = async (q) => (await get(`/api/diff?${new URLSearchParams(q)}`));
+  r.write('a.txt', 'staged\n'); r.g('add', '.'); r.write('a.txt', 'worktree\n');
+  r.write('한글 *.txt', 'new\n');
+  assert.match((await diff({ path: 'a.txt', staged: 1 })).body.patch, /-one\n\+staged/);
+  assert.match((await diff({ path: 'a.txt' })).body.patch, /-staged\n\+worktree/);
+  assert.match((await diff({ path: '한글 *.txt', untracked: 1 })).body.patch, /\+new/);
+  const outside = path.join(tmp('gd-out-'), 'secret'); fs.writeFileSync(outside, 'secret\n');
+  // Also what a file deleted since the last status gets: nothing is read, and it is not an error.
+  for (const p of [outside, path.relative(r.dir, outside), '.git/config', 'a.txt', 'deleted.txt']) {
+    const res = await diff({ path: p, untracked: 1 });
+    assert.strictEqual(res.status, 200, p);
+    assert.deepStrictEqual(res.body, { patch: '', truncated: false, gone: true }, p);
+  }
+  r.g('reset', '-q');
+  const { hash } = (await post('/api/stash')).body.snapshot.stashes[0];
+  const { files } = (await get(`/api/stash-files?hash=${hash}`)).body;
+  assert.deepStrictEqual(files.map((f) => [f.code, f.path, f.untracked]), [['M', 'a.txt', false], ['A', '한글 *.txt', true]]);
+  assert.match((await diff({ path: 'a.txt', stash: hash })).body.patch, /-one\n\+worktree/);
+  assert.match((await diff({ path: '한글 *.txt', untracked: 1, stash: hash })).body.patch, /\+new/);
 });
 
 test('push / fetch / pull against a local bare remote; ahead-behind; force push', async (t) => {

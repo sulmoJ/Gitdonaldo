@@ -7,6 +7,7 @@ const LANE_COLORS = [
   '#46a6ff', '#6ee7b7', '#f0b457', '#f0768b', '#b98cf0',
   '#4fd1c5', '#f6ad55', '#a0aec0', '#63b3ed', '#9ae6b4',
 ];
+const STASH_COLOR = '#b98cf0';
 const laneColor = (i) => LANE_COLORS[((i % LANE_COLORS.length) + LANE_COLORS.length) % LANE_COLORS.length];
 
 const $ = (id) => document.getElementById(id);
@@ -97,6 +98,25 @@ function layout(commits) {
   return { rows, laneCount: Math.max(1, maxLane) };
 }
 
+/**
+ * Rows of the graph: the loaded commits plus two kinds of rows that are not history.
+ *   wip   : uncommitted changes, on top, hanging off HEAD
+ *   stash : right above the commit it was made on, so it stays put whatever is checked out
+ * These carry `kind` and `base` (the commit they belong to); `hash` is only a key for layout().
+ */
+function graphItems({ commits, status, stashes, repo }) {
+  const byBase = new Map();
+  for (const s of stashes) {
+    if (!byBase.has(s.base)) byBase.set(s.base, []);
+    byBase.get(s.base).push({ kind: 'stash', hash: `stash:${s.hash}`, base: s.base, parents: [s.base], stash: s });
+  }
+  const items = commits.flatMap((c) => [...(byBase.get(c.hash) || []), c]);
+  if (status.count) items.unshift({ kind: 'wip', hash: 'wip', base: repo.head, parents: repo.head ? [repo.head] : [] });
+  return items;
+}
+/** Is this row inside the focus set? WIP and stash rows follow their base commit. */
+const isLit = (focus, c) => focus.has(c.kind ? c.base : c.hash);
+
 const laneX = (k) => PAD + k * LANE_W;
 
 /** focus: Set of commit hashes to keep bright (null = no focus, everything bright). */
@@ -120,8 +140,8 @@ function drawGraph(rows, laneCount, refHashes = new Set(), focus = null) {
       const pp = posByHash.get(ph);
       if (!pp) continue;
       const x2 = laneX(pp.lane), y2 = yOf(pp.i);
-      const color = laneColor(Math.max(r.lane, pp.lane));
-      const d = dim(!(focus && focus.has(r.commit.hash) && focus.has(ph)));
+      const color = r.commit.kind === 'stash' ? STASH_COLOR : laneColor(Math.max(r.lane, pp.lane));
+      const d = dim(!(focus && isLit(focus, r.commit) && focus.has(ph))) + (r.commit.kind ? ' stroke-dasharray="4 3"' : '');
       if (x1 === x2) {
         out += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${color}" stroke-width="2"${d}/>`;
       } else {
@@ -134,13 +154,20 @@ function drawGraph(rows, laneCount, refHashes = new Set(), focus = null) {
   // Dashed connector from the ref column to the node of every commit that has refs.
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i];
-    if (!refHashes.has(r.commit.hash)) continue;
-    out += `<line x1="0" y1="${yOf(i)}" x2="${laneX(r.lane) - NODE_R - 2}" y2="${yOf(i)}" stroke="${laneColor(r.lane)}" stroke-opacity=".45" stroke-width="1" stroke-dasharray="2 3"${dim(focus && !focus.has(r.commit.hash))}/>`;
+    if (!r.commit.kind && !refHashes.has(r.commit.hash)) continue;
+    out += `<line x1="0" y1="${yOf(i)}" x2="${laneX(r.lane) - NODE_R - 2}" y2="${yOf(i)}" stroke="${laneColor(r.lane)}" stroke-opacity=".45" stroke-width="1" stroke-dasharray="2 3"${dim(focus && !isLit(focus, r.commit))}/>`;
   }
 
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i];
-    out += `<circle cx="${laneX(r.lane)}" cy="${yOf(i)}" r="${NODE_R}" fill="${laneColor(r.lane)}" stroke="#15171c" stroke-width="2"${dim(focus && !focus.has(r.commit.hash))}/>`;
+    const x = laneX(r.lane), y = yOf(i), d = dim(focus && !isLit(focus, r.commit));
+    if (r.commit.kind === 'wip') {
+      out += `<circle cx="${x}" cy="${y}" r="${NODE_R + 1}" fill="#15171c" stroke="${laneColor(r.lane)}" stroke-width="2" stroke-dasharray="3 2"${d}/>`;
+    } else if (r.commit.kind === 'stash') {
+      out += `<rect x="${x - NODE_R}" y="${y - NODE_R}" width="${NODE_R * 2}" height="${NODE_R * 2}" rx="2" fill="#15171c" stroke="${STASH_COLOR}" stroke-width="2" stroke-dasharray="3 2"${d}/>`;
+    } else {
+      out += `<circle cx="${x}" cy="${y}" r="${NODE_R}" fill="${laneColor(r.lane)}" stroke="#15171c" stroke-width="2"${d}/>`;
+    }
   }
   svg.innerHTML = out;
   $('refColSplit').style.height = Math.max(height, $('graphScroll').clientHeight) + 'px';
@@ -451,15 +478,58 @@ function commitMenu(e, c) {
   ]);
 }
 
+const stashTitle = (s) => s.message.replace(/^On [^:]+: /, '');
+
+/** Apply and pop act on whatever is checked out now, not on the branch the stash came from. */
 function stashMenu(e, s) {
   e.preventDefault();
+  const cur = currentBranch() || 'HEAD';
+  // Sent by hash: indexes shift when another stash is added or dropped outside the app.
+  const run = (op, success) => runWrite(`/api/stash/${op}`, { hash: s.hash }, { label: `stash ${op}`, success });
   openMenu(e.clientX, e.clientY, [
-    { header: s.ref },
-    { label: '적용 (apply)', action: () => runWrite('/api/stash/apply', { index: s.index }, { label: 'stash apply', success: `${s.ref} 적용` }) },
-    { label: '꺼내기 (pop)', action: () => runWrite('/api/stash/pop', { index: s.index }, { label: 'stash pop', success: `${s.ref} pop` }) },
+    { header: `${s.ref} ${stashTitle(s)}` },
+    { label: `${cur}에 적용 (apply) — stash 유지`, action: () => run('apply', `${s.ref}을(를) ${cur}에 적용`) },
+    { label: `${cur}에 꺼내기 (pop) — stash 삭제`, action: () => run('pop', `${s.ref}을(를) ${cur}에 꺼냈습니다`) },
     '-',
-    { label: '삭제 (drop)…', danger: true, action: () => runWrite('/api/stash/drop', { index: s.index }, { label: 'stash drop', success: `${s.ref} 삭제` }) },
+    { label: '삭제 (drop)…', danger: true, action: () => run('drop', `${s.ref} 삭제`) },
   ]);
+}
+
+function wipMenu(e) {
+  e.preventDefault();
+  const { files } = state.status;
+  openMenu(e.clientX, e.clientY, [
+    { header: `커밋하지 않은 변경 ${files.length}개` },
+    { label: 'Stash…', action: promptStash },
+    '-',
+    { label: '모두 스테이징', disabled: !files.some((f) => f.unstaged), action: stageAll },
+    { label: '모두 내리기', disabled: !files.some((f) => f.staged), action: unstageAll },
+  ]);
+}
+
+const stageAll = () => runWrite('/api/stage', { all: true }, { label: 'stage' });
+const unstageAll = () => runWrite('/api/unstage', { all: true }, { label: 'unstage' });
+
+/** What the server will do (opStashPush): a partly staged tree stashes the staged part only. */
+async function promptStash() {
+  const files = state.status ? state.status.files : [];
+  const staged = files.filter((f) => f.staged);
+  const partial = staged.length > 0 && files.some((f) => f.unstaged);
+  const v = await openDialog({
+    title: partial ? `스테이징한 변경만 stash (${staged.length}개)` : `변경 사항 모두 stash (${files.length}개)`,
+    message: partial
+      ? '스테이징한 변경만 stash에 들어가고, 스테이징하지 않은 변경은 작업 트리에 그대로 남습니다.'
+      : '새 파일을 포함한 모든 변경이 stash에 들어가고 작업 트리가 깨끗해집니다.',
+    details: (partial ? staged : files).slice(0, 100).map((f) => f.path),
+    fields: [{ name: 'message', label: '메시지 (선택)' }],
+    okLabel: 'Stash',
+  });
+  if (v) {
+    runWrite('/api/stash', { message: v.message }, {
+      label: 'stash',
+      success: (r) => (r.mode === 'staged' ? `스테이징한 변경 ${r.count}개를 stash에 저장했습니다` : `변경 ${r.count}개를 모두 stash에 저장했습니다`),
+    });
+  }
 }
 
 // ---- drag & drop between refs ----------------------------------------------------------
@@ -619,7 +689,8 @@ function applyFocus(redraw = true) {
   const set = focusSet();
   if (redraw && state.graph) drawGraph(state.graph.rows, state.graph.laneCount, state.graph.refHashes, set);
   $('graphpane').classList.toggle('focusing', Boolean(set));
-  for (const li of document.querySelectorAll('#commitList li')) li.classList.toggle('dim', Boolean(set) && !set.has(li.dataset.hash));
+  const rows = state.graph ? state.graph.rows : [];
+  document.querySelectorAll('#commitList li').forEach((li, i) => li.classList.toggle('dim', Boolean(set) && !isLit(set, rows[i].commit)));
   for (const n of document.querySelectorAll('[data-refname]')) n.classList.toggle('focused', Boolean(set) && n.dataset.refname === state.focusRef);
   const bar = $('focusBar');
   bar.hidden = !set;
@@ -670,7 +741,9 @@ function renderList(rows, graphWidth, refs) {
   ul.innerHTML = '';
   for (let i = 0; i < rows.length; i++) {
     const c = rows[i].commit;
+    if (c.kind) { ul.appendChild(extraRow(c, graphWidth)); continue; }
     const li = document.createElement('li');
+    li.dataset.key = c.hash;
     li.dataset.hash = c.hash;
     li.style.height = ROW_H + 'px';
     if (state.repo && c.hash === state.repo.head) li.classList.add('is-head');
@@ -704,18 +777,244 @@ function renderList(rows, graphWidth, refs) {
     li.appendChild(el('span', 'c-date', shortDate(c.date)));
     li.appendChild(el('span', 'c-hash', c.hash.slice(0, 7)));
 
-    li.addEventListener('click', () => selectCommit(c.hash, li));
+    li.addEventListener('click', () => selectCommit(c.hash));
     li.addEventListener('contextmenu', (e) => commitMenu(e, c));
     ul.appendChild(li);
   }
 }
 
+/** Row for uncommitted changes or a stash (see graphItems). */
+function extraRow(c, graphWidth) {
+  const s = c.stash;
+  const li = el('li', `extra-row ${c.kind}`);
+  li.dataset.key = c.hash;
+  li.style.height = ROW_H + 'px';
+  const col = el('span', 'c-refcol');
+  const chips = el('span', 'c-refs');
+  chips.appendChild(el('span', `c-chip ${c.kind}`, s ? s.ref : `✎ ${currentBranch() || 'HEAD'}`));
+  col.appendChild(chips);
+  li.appendChild(col);
+  const spacer = el('span', 'c-spacer');
+  spacer.style.width = graphWidth + 'px';
+  li.appendChild(spacer);
+  const { files } = state.status;
+  const nStaged = files.filter((f) => f.staged).length;
+  li.appendChild(el('span', 'c-subject', s ? stashTitle(s)
+    : `커밋하지 않은 변경 ${files.length}개${nStaged ? ` · 스테이징 ${nStaged}개` : ''}`));
+  li.appendChild(el('span', 'c-author'));
+  li.appendChild(el('span', 'c-date', s ? shortDate(s.date) : ''));
+  li.appendChild(el('span', 'c-hash', s ? s.hash.slice(0, 7) : ''));
+  li.title = s ? `${s.message}\n클릭: 변경 내용 · 우클릭: apply / pop / drop` : '클릭: diff와 파일별 스테이징 · 우클릭: stash';
+  li.addEventListener('click', () => (s ? selectStash(s) : selectWip()));
+  li.addEventListener('contextmenu', (e) => (s ? stashMenu(e, s) : wipMenu(e)));
+  return li;
+}
+
+const rowOf = (key) => document.querySelector(`#commitList li[data-key="${key}"]`);
+
 let detailSeq = 0;
-async function selectCommit(hash, li) {
+/** Mark `key` (commit hash, "wip" or "stash:<hash>") as the selection. Returns the token that later responses check. */
+function beginSelect(key) {
   document.querySelectorAll('#commitList li.selected').forEach((e) => e.classList.remove('selected'));
-  if (li) li.classList.add('selected');
-  state.selected = hash;
-  const seq = ++detailSeq;
+  rowOf(key)?.classList.add('selected');
+  if (state.selected !== key) { openFiles.clear(); diffCache.clear(); }
+  state.selected = key;
+  $('layout').classList.toggle('diff-open', key === 'wip' || key.startsWith('stash:'));
+  return ++detailSeq;
+}
+
+/** Show whatever a selection key stands for. Returns false when it no longer exists. */
+function selectKey(key) {
+  if (key === 'wip') {
+    if (!state.status || !state.status.count) return false;
+    showWip();
+  } else if (key.startsWith('stash:')) {
+    const s = state.stashes.find((x) => `stash:${x.hash}` === key);
+    if (!s) return false;
+    selectStash(s);
+  } else {
+    if (!rowOf(key)) return false;
+    selectCommit(key);
+  }
+  return true;
+}
+
+// ---- detail panel: file diffs of the uncommitted changes or of a stash ---------------------
+
+const openFiles = new Map(); // path -> expanded? Remembered while the same row stays selected.
+const diffCache = new Map(); // query string -> last response, shown until the fresh one arrives.
+const AUTO_OPEN = 8; // files expanded at first; the rest load their diff when opened
+
+function renderPatch(box, d) {
+  box.innerHTML = '';
+  if (d.error) { box.appendChild(el('div', 'error', d.error)); return; }
+  if (d.gone) { box.appendChild(el('div', 'diff-note', '파일이 그 사이 바뀌었습니다. 새로고침하세요.')); return; }
+  const lines = d.patch.split('\n');
+  if (lines[lines.length - 1] === '') lines.pop();
+  const first = lines.findIndex((l) => l.startsWith('@@'));
+  if (first < 0) {
+    const meta = lines.filter((l) => /^(old mode|new mode|new file|deleted file|rename|similarity|Binary)/.test(l));
+    box.appendChild(el('div', 'diff-note', lines.some((l) => l.startsWith('Binary files')) ? '바이너리 파일' : (meta.join('\n') || '내용 변경 없음')));
+    return;
+  }
+  const pre = el('div', 'diff-lines');
+  let nCols = 1, oldNo = 0, newNo = 0;
+  for (const l of lines.slice(first)) {
+    const h = /^(@@+) -(\d+)\S* .*?\+(\d+)/.exec(l);
+    let cls = '', no = '';
+    if (h) {
+      nCols = h[1].length - 1; // conflicts give a combined diff: one marker column per side
+      oldNo = Number(h[2]); newNo = Number(h[3]);
+      cls = 'hunk';
+    } else if (l[0] !== '\\') {
+      const mark = l.slice(0, nCols);
+      if (mark.includes('-')) { cls = 'del'; if (nCols === 1) no = oldNo; oldNo++; }
+      else {
+        if (mark.includes('+')) cls = 'add'; else oldNo++;
+        no = newNo++;
+      }
+    }
+    const row = el('div', `dl ${cls}`);
+    row.appendChild(el('span', 'dl-no', String(no)));
+    row.appendChild(el('span', 'dl-text', l));
+    pre.appendChild(row);
+  }
+  box.appendChild(pre);
+  if (d.truncated) box.appendChild(el('div', 'diff-note', '파일이 커서 앞부분만 표시합니다.'));
+}
+
+/** f: { path, origPath, code, conflicted, check, sections: [{ label, query }] }. check is an optional checkbox node. */
+function fileCard(f, seq) {
+  if (!openFiles.has(f.path)) openFiles.set(f.path, [...openFiles.values()].filter(Boolean).length < AUTO_OPEN);
+  const card = el('section', 'fcard');
+  card.dataset.path = f.path;
+  const head = el('div', 'fcard-head');
+  if (f.check) head.appendChild(f.check);
+  const toggle = el('button', 'fcard-toggle');
+  toggle.type = 'button';
+  toggle.appendChild(el('span', 'caret'));
+  toggle.appendChild(el('span', `xy xy-${f.conflicted ? 'U' : f.code === '?' ? 'N' : f.code}`, f.conflicted ? '!' : XY_LABEL[f.code] || f.code));
+  toggle.appendChild(el('span', 'fcard-name', (f.origPath ? `${f.origPath} → ` : '') + f.path));
+  head.appendChild(toggle);
+  card.appendChild(head);
+  const body = el('div', 'fcard-body');
+  card.appendChild(body);
+
+  let loaded = false;
+  const sync = () => {
+    const open = openFiles.get(f.path);
+    card.classList.toggle('open', open);
+    toggle.setAttribute('aria-expanded', String(open));
+    body.hidden = !open;
+    if (!open || loaded) return;
+    loaded = true;
+    for (const s of f.sections) {
+      if (s.label) body.appendChild(el('div', 'diff-label', s.label));
+      const box = el('div', 'diff-box');
+      body.appendChild(box);
+      const key = JSON.stringify(s.query);
+      if (diffCache.has(key)) renderPatch(box, diffCache.get(key));
+      else box.appendChild(el('div', 'diff-note', '불러오는 중…'));
+      api('/api/diff', s.query).catch((e) => ({ error: e.message })).then((d) => {
+        if (seq !== detailSeq) return;
+        diffCache.set(key, d);
+        renderPatch(box, d);
+      });
+    }
+  };
+  toggle.addEventListener('click', () => { openFiles.set(f.path, !openFiles.get(f.path)); sync(); });
+  sync();
+  return card;
+}
+
+function detailButton(label, onClick, disabled = false) {
+  const b = el('button', 'btn small', label);
+  b.disabled = disabled;
+  b.addEventListener('click', onClick);
+  return b;
+}
+
+function showDetail(nodes) {
+  $('detailEmpty').hidden = true;
+  const body = $('detailBody');
+  body.hidden = false;
+  body.replaceChildren(...nodes);
+}
+
+const byPath = (a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+
+/** Uncommitted changes: every file with its diff and a checkbox that stages or unstages it. */
+function showWip() {
+  const seq = beginSelect('wip');
+  const scroll = $('detail').scrollTop;
+  const { files } = state.status;
+  const nStaged = files.filter((f) => f.staged).length;
+  const bar = el('div', 'detail-actions');
+  bar.append(
+    detailButton('모두 스테이징', stageAll, !files.some((f) => f.unstaged)),
+    detailButton('모두 내리기', unstageAll, !nStaged),
+    detailButton('Stash…', promptStash),
+  );
+  // Sorted by path so that a file keeps its place when it moves between staged and unstaged.
+  const cards = [...files].sort(byPath).map((f) => {
+    const check = el('input', 'stage-check');
+    check.type = 'checkbox';
+    check.checked = f.staged && !f.unstaged;
+    check.indeterminate = f.staged && f.unstaged;
+    check.title = f.conflicted ? '해결됨으로 표시 (스테이징)' : check.checked ? '스테이징 취소' : check.indeterminate ? '나머지 변경도 스테이징' : '스테이징';
+    check.setAttribute('aria-label', `${f.path} 스테이징`);
+    check.addEventListener('change', async () => {
+      const paths = check.checked || !f.origPath ? [f.path] : [f.path, f.origPath];
+      const ok = await runWrite(check.checked ? '/api/stage' : '/api/unstage', { paths }, { label: check.checked ? 'stage' : 'unstage' });
+      if (!ok && state.selected === 'wip' && state.status) showWip(); // refused: put the checkbox back
+    });
+    const both = f.staged && f.unstaged;
+    const sections = [];
+    if (f.staged) sections.push({ label: both ? '스테이징됨' : '', query: { path: f.path, staged: 1, ...(f.origPath ? { orig: f.origPath } : {}) } });
+    if (f.unstaged) sections.push({ label: both ? '스테이징 안 됨' : '', query: { path: f.path, ...(f.untracked ? { untracked: 1 } : {}) } });
+    return fileCard({ ...f, code: f.staged ? f.xy[0] : f.untracked ? '?' : f.xy[1], check, sections }, seq);
+  });
+  showDetail([
+    el('h2', null, '커밋하지 않은 변경'),
+    el('div', 'detail-sub', `${currentBranch() || 'detached HEAD'} · 파일 ${files.length}개 · 스테이징 ${nStaged}개`),
+    bar, ...cards,
+  ]);
+  $('detail').scrollTop = scroll;
+}
+
+/** Click on the row: show it at once, and reload if the files changed since the last load. */
+async function selectWip() {
+  $('detail').scrollTop = 0;
+  showWip();
+  const seq = detailSeq;
+  const fresh = await api('/api/status').catch(() => null);
+  if (seq !== detailSeq || !fresh || fresh.error || state.busy) return;
+  if (JSON.stringify(fresh) !== JSON.stringify(state.status)) load();
+}
+
+async function selectStash(s) {
+  const seq = beginSelect(`stash:${s.hash}`);
+  const d = await api('/api/stash-files', { hash: s.hash }).catch((e) => ({ error: e.message }));
+  if (seq !== detailSeq) return;
+  const bar = el('div', 'detail-actions');
+  bar.appendChild(detailButton('적용 / 꺼내기 ▾', (e) => {
+    e.stopPropagation();
+    stashMenu(e, state.stashes.find((x) => x.hash === s.hash) || s); // its stash@{n} may have moved since
+  }));
+  showDetail([
+    el('h2', null, stashTitle(s)),
+    el('div', 'detail-sub', `${s.message.match(/^(?:WIP on|On) ([^:]+):/)?.[1] || 'stash'} · ${new Date(s.date).toLocaleString('ko-KR')} · 기준 커밋 ${s.base.slice(0, 7)}`),
+    bar,
+    ...(d.error ? [el('div', 'error', d.error)] : [...d.files].sort(byPath).map((f) => fileCard({
+      ...f,
+      sections: [{ query: { path: f.path, stash: s.hash, ...(f.untracked ? { untracked: 1 } : {}), ...(f.origPath ? { orig: f.origPath } : {}) } }],
+    }, seq))),
+  ]);
+  $('detail').scrollTop = 0;
+}
+
+async function selectCommit(hash) {
+  const seq = beginSelect(hash);
   const d = await api('/api/commit', { hash });
   if (seq !== detailSeq) return; // a later click won
   $('detailEmpty').hidden = true;
@@ -736,6 +1035,8 @@ async function selectCommit(hash, li) {
 
 function clearDetail() {
   state.selected = null;
+  detailSeq++; // drop responses still in flight
+  $('layout').classList.remove('diff-open');
   $('detailBody').hidden = true;
   $('detailBody').innerHTML = '';
   $('detailEmpty').hidden = false;
@@ -973,11 +1274,14 @@ function renderStashes(stashes) {
   for (const s of stashes) {
     const li = document.createElement('li');
     li.appendChild(el('span', 'dot stash'));
-    li.appendChild(el('span', 'label', s.message.replace(/^On [^:]+: /, '')));
+    li.appendChild(el('span', 'label', stashTitle(s)));
     li.appendChild(el('span', 'mini', `{${s.index}}`));
-    li.title = `${s.ref}: ${s.message}\n우클릭: apply / pop / drop`;
+    li.title = `${s.ref}: ${s.message}\n클릭: 변경 내용 · 우클릭: apply / pop / drop`;
     li.addEventListener('contextmenu', (e) => stashMenu(e, s));
-    li.addEventListener('click', (e) => stashMenu(e, s));
+    li.addEventListener('click', () => {
+      selectStash(s);
+      rowOf(`stash:${s.hash}`)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    });
     ul.appendChild(li);
   }
 }
@@ -1350,7 +1654,7 @@ async function load({ restore = false } = {}) {
     $('repoInput').value = repo.path;
 
     renderStatusSummary(status);
-    const { rows, laneCount } = layout(commits);
+    const { rows, laneCount } = layout(graphItems(state));
     const refHashes = new Set(visibleRefs(refs).map((r) => r.target || r.oid));
     state.graph = { rows, laneCount, refHashes };
     if (state.focusRef && !visibleRefs(refs).some((r) => r.refname === state.focusRef)) state.focusRef = null;
@@ -1363,15 +1667,13 @@ async function load({ restore = false } = {}) {
     renderOpBanner();
     renderRemoteBar();
 
-    if (repoChanged || !commits.some((c) => c.hash === state.selected)) clearDetail();
-    else {
-      const li = document.querySelector(`#commitList li[data-hash="${state.selected}"]`);
-      if (li) li.classList.add('selected');
-    }
+    // Commits and stashes never change, so their panel stays as it is; uncommitted changes do.
+    if (repoChanged || !state.selected || (state.selected !== 'wip' && !rowOf(state.selected))) clearDetail();
+    else if (state.selected === 'wip') { if (!selectKey('wip')) clearDetail(); }
+    else rowOf(state.selected).classList.add('selected');
     if (restore && tab.ui) {
       $('graphScroll').scrollTop = tab.ui.scrollTop || 0;
-      const li = tab.ui.selected && document.querySelector(`#commitList li[data-hash="${tab.ui.selected}"]`);
-      if (li) selectCommit(tab.ui.selected, li);
+      if (tab.ui.selected) selectKey(tab.ui.selected);
     }
     $('sbLeft').textContent = repo.path;
     renderTabs();
@@ -1398,7 +1700,6 @@ function resetView() {
   for (const id of ['localRefs', 'remoteRefs', 'tagRefs', 'stashList']) $(id).innerHTML = '';
   for (const id of ['localCount', 'remoteCount', 'tagCount', 'stashCount']) $(id).textContent = '0';
   $('status').textContent = '—';
-  detailSeq++; // drop a commit detail still in flight
   clearDetail();
   renderWorkArea();
   renderOpBanner();
@@ -1510,8 +1811,8 @@ $('repoInput').addEventListener('keydown', (e) => {
 $('status').addEventListener('click', () => { state.workOpen = !state.workOpen; renderWorkArea(); });
 $('waCloseBtn').addEventListener('click', () => { state.workOpen = false; renderWorkArea(); });
 
-$('stageAllBtn').addEventListener('click', () => runWrite('/api/stage', { all: true }, { label: 'stage' }));
-$('unstageAllBtn').addEventListener('click', () => runWrite('/api/unstage', { all: true }, { label: 'unstage' }));
+$('stageAllBtn').addEventListener('click', stageAll);
+$('unstageAllBtn').addEventListener('click', unstageAll);
 $('discardAllBtn').addEventListener('click', () => runWrite('/api/discard', { all: true }, { label: 'discard', success: '작업 트리 변경을 버렸습니다' }));
 
 async function doCommit() {
@@ -1533,17 +1834,7 @@ $('amendChk').addEventListener('change', async () => {
   if (!d.error) $('commitMsg').value = d.subject + (d.body ? `\n\n${d.body.trim()}` : '');
 });
 
-$('stashBtn').addEventListener('click', async () => {
-  const v = await openDialog({
-    title: '변경 사항 stash',
-    fields: [
-      { name: 'message', label: '메시지 (선택)' },
-      { name: 'includeUntracked', label: '추적하지 않는 새 파일도 포함', type: 'checkbox', value: true },
-    ],
-    okLabel: 'Stash',
-  });
-  if (v) runWrite('/api/stash', v, { label: 'stash', success: 'stash에 저장했습니다' });
-});
+$('stashBtn').addEventListener('click', promptStash);
 
 $('opContinueBtn').addEventListener('click', () => runWrite('/api/op/continue', {}, { label: 'continue', success: (r) => `${r.continued} 완료` }));
 $('opAbortBtn').addEventListener('click', async () => {

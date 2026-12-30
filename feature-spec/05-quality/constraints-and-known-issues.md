@@ -10,7 +10,7 @@ v0.1.0 코드 검토와 실제 API 호출·E2E 실행으로 확인한 내용이�
 | 갱신 | 쓰기 후에는 자동으로 전체 재조회. 외부 변경은 수동 새로고침. 파일 감시·폴링 없음 |
 | 쓰기 범위 | 파일 단위 스테이징만(hunk 단위 없음). 대화형 rebase, 브랜치 이름 변경, 원격 브랜치 삭제, 태그 push 없음 ([write-operations D](../06-roadmap/write-operations.md#d-아직-안-한-것)) |
 | 화면 | 고정 3열 레이아웃, 반응형·라이트 모드 없음 |
-| 기능 | 검색·필터, 파일별 diff, blame 없음 |
+| 기능 | 검색·필터, 커밋의 파일별 diff, blame 없음(커밋하지 않은 변경과 stash는 파일별 diff 있음) |
 | 실행 환경 | 시스템 `git` 필요. 데스크톱 앱은 Node 불필요(Electron 내장), 브라우저 모드는 Node 18+ |
 | 배포 | macOS만 출시. ad-hoc 서명이며 공증·자동 업데이트 없음 → 받은 dmg는 Gatekeeper가 막아 사용자가 직접 허용해야 한다([packaging](../00-overview/packaging.md#서명-상태)) |
 
