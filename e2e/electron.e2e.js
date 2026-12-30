@@ -95,6 +95,29 @@ function rawStatus(port, p, headers) {
   await win.waitForFunction(() => document.querySelectorAll('#commitList li').length === 3);
   check(execFileSync('git', ['-C', repo, 'log', '-1', '--format=%s']).toString().trim() === 'three', 'stage + commit from the UI');
 
+  // ---- ref chips: single click toggles focus, double click checks out --------------------
+  g('branch', 'feat', 'HEAD~1');
+  await win.click('#refreshBtn');
+  const chip = (name) => win.locator(`#commitList .c-chip[data-refname="refs/heads/${name}"]`);
+  const rowTop = () => win.evaluate(() => document.querySelector('#commitList li').getBoundingClientRect().top);
+  const head = () => execFileSync('git', ['-C', repo, 'branch', '--show-current']).toString().trim();
+  await chip('feat').waitFor();
+  const topBefore = await rowTop();
+  await chip('feat').click();
+  check(await win.isVisible('#focusBar') && await chip('feat').evaluate((n) => n.classList.contains('focused')), 'click on a chip focuses its branch');
+  check(await rowTop() === topBefore, 'showing the focus bar does not move the rows');
+  await sleep(600); // keep the next click from counting as a double click
+  await chip('feat').click();
+  check(await win.isHidden('#focusBar') && head() === 'main', 'second single click clears the focus, no checkout');
+  await sleep(600);
+  // feat sits on the 2nd row, main on the 1st: the top row must not end up under the bar either.
+  for (const name of ['feat', 'main']) {
+    await chip(name).dblclick();
+    const done = await win.waitForFunction((n) => document.querySelector('#commitList .c-chip.head')?.dataset.refname === `refs/heads/${n}`, name, { timeout: 5000 })
+      .then(() => true, () => false);
+    check(done && head() === name, `double click on the ${name} chip checks it out`);
+  }
+
   // ---- tabs: open a second repo next to the first ---------------------------------------
   const tabCount = () => win.locator('#tabList .tab').count();
   const activeLabel = () => win.textContent('#tabList .tab.active .tab-label');
