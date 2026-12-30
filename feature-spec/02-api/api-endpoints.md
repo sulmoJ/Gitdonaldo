@@ -84,7 +84,7 @@
 | `limit` | 300 | 최대 2000 | 가져올 커밋 수. 숫자가 아니거나 0이면 300, 2000을 넘으면 2000 |
 | `hide` | 없음 | 여러 번, 최대 1000개 | 그래프 시작점에서 뺄 ref. 전체 이름(`refs/heads/x`) 또는 폴더(`refs/heads/dir/*`, 하위 폴더 포함). 형식이 다르면 400 `BAD_HIDE` |
 
-`hide`가 없으면 `git log --all`, 있으면 `--exclude=<hide>… --glob=refs/*`에 HEAD가 detached일 때만 `HEAD`를 더해 걷는다. 숨긴 ref에서만 닿는 커밋이 빠진다.
+stash 커밋(`refs/stash`)은 항상 빼고, 대신 각 stash의 `base` 커밋을 시작점에 넣는다(브랜치가 지워져도 stash 위치가 남는다. 숨긴 브랜치에 있는 `base`는 함께 숨는다). `hide`가 없으면 `git log --all`, 있으면 `--exclude=<hide>… --glob=refs/*`에 HEAD가 detached일 때만 `HEAD`를 더해 걷는다. 숨긴 ref에서만 닿는 커밋이 빠진다.
 
 **응답 200** — 배열. 자식이 부모보다 먼저 나오는 순서(그 안에서 커밋 날짜 내림차순).
 ```json
@@ -200,8 +200,26 @@ upstream이 없으면 `{ "ahead": 0, "behind": 0, "noUpstream": true }`. 명령:
 ## GET /api/stashes
 
 ```json
-[{ "index": 0, "ref": "stash@{0}", "hash": "…", "message": "On main: wip", "date": "2026-11-19T10:00:00+09:00" }]
+[{ "index": 0, "ref": "stash@{0}", "hash": "…", "message": "On main: wip", "date": "2026-11-19T10:00:00+09:00", "base": "…", "untracked": null }]
 ```
+`base`: stash를 만든 시점의 HEAD 커밋. `untracked`: 새 파일을 담은 커밋(없으면 `null`).
+
+## GET /api/stash-files
+
+`?hash=<stash 해시>`. `/api/stashes` 항목에 `files: [{ code, path, origPath?, untracked }]`를 더해 준다. `code`는 `A`/`M`/`D`/`R` 등. 목록에 없는 해시는 400.
+
+## GET /api/diff
+
+파일 하나의 패치. 응답 `{ patch, truncated }`(약 300KB에서 자름).
+
+| 쿼리 | 설명 |
+|---|---|
+| `path` | 필수. 레포 최상위 기준 경로 |
+| `orig` | 이름 변경의 원래 경로 |
+| `staged=1` | HEAD → 인덱스 |
+| `untracked=1` | 새 파일. git이 이 레포의 추적 안 하는 파일로 나열하는 경로만 읽는다. 그 밖(그 사이 지워졌거나 스테이징된 파일 포함)은 빈 `patch`와 `gone: true` |
+| `stash=<해시>` | 그 stash의 변경. 새 파일 부분은 `untracked=1`과 함께 |
+| (없음) | 인덱스 → 작업 트리 |
 
 ## GET /api/remotes
 

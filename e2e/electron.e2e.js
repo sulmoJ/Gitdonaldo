@@ -75,7 +75,7 @@ function rawStatus(port, p, headers) {
   await app.evaluate(({ dialog }, p) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [p] }); }, repo);
   await win.click('#openBtn');
   await win.waitForSelector('#commitList li');
-  check(await win.locator('#commitList li').count() === 2, 'selected repo shows its 2 commits');
+  check(await win.locator('#commitList li[data-hash]').count() === 2, 'selected repo shows its 2 commits');
   await win.click('#commitList li');
   await win.waitForSelector('#detailBody h2');
   check(await win.textContent('#detailBody h2') === 'two', 'commit detail loads');
@@ -92,8 +92,33 @@ function rawStatus(port, p, headers) {
   await win.waitForFunction(() => document.querySelector('#stagedCount').textContent === '1');
   await win.fill('#commitMsg', 'three');
   await win.click('#commitBtn');
-  await win.waitForFunction(() => document.querySelectorAll('#commitList li').length === 3);
+  await win.waitForFunction(() => document.querySelectorAll('#commitList li[data-hash]').length === 3);
   check(execFileSync('git', ['-C', repo, 'log', '-1', '--format=%s']).toString().trim() === 'three', 'stage + commit from the UI');
+
+  // ---- uncommitted changes and stashes in the graph -------------------------------------
+  const git = (...a) => execFileSync('git', ['-C', repo, ...a]).toString().trim();
+  fs.writeFileSync(path.join(repo, 'e2e.txt'), 'changed\n');
+  fs.writeFileSync(path.join(repo, 'new.txt'), 'new\n');
+  await win.click('#refreshBtn');
+  await win.click('.extra-row.wip');
+  await win.waitForFunction(() => document.querySelectorAll('.fcard .dl.add').length === 2);
+  check(true, 'uncommitted changes row shows the diff of each file');
+  await win.click('.fcard[data-path="e2e.txt"] .stage-check');
+  await win.waitForFunction(() => document.querySelector('.fcard[data-path="e2e.txt"] .stage-check').checked && !document.body.classList.contains('busy'));
+  check(git('diff', '--cached', '--name-only') === 'e2e.txt', 'checkbox stages one file');
+  await win.click('.extra-row.wip', { button: 'right' });
+  await win.click('.ctx-item:has-text("Stash")');
+  await win.click('#modalOkBtn');
+  await win.waitForSelector('.extra-row.stash');
+  check(git('status', '--porcelain') === '?? new.txt', 'partly staged: only the staged file is stashed');
+  await win.waitForFunction(() => !document.body.classList.contains('busy'));
+  await win.click('.extra-row.stash', { button: 'right' });
+  await win.click('.ctx-item:has-text("pop")');
+  await win.waitForFunction(() => !document.querySelector('.extra-row.stash') && !document.body.classList.contains('busy'));
+  check(git('status', '--porcelain') === 'M e2e.txt\n?? new.txt', 'pop from the graph restores the change');
+  git('checkout', '-q', '--', 'e2e.txt'); fs.unlinkSync(path.join(repo, 'new.txt'));
+  await win.click('#refreshBtn');
+  await win.waitForFunction(() => !document.querySelector('.extra-row'));
 
   // ---- tabs: open a second repo next to the first ---------------------------------------
   const tabCount = () => win.locator('#tabList .tab').count();
@@ -103,28 +128,28 @@ function rawStatus(port, p, headers) {
   await win.fill('#commitMsg', 'draft for repo 1');
   await app.evaluate(({ dialog }, p) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [p] }); }, repo2);
   await win.click('#newTabBtn');
-  await win.waitForFunction(() => document.querySelectorAll('#commitList li').length === 1);
+  await win.waitForFunction(() => document.querySelectorAll('#commitList li[data-hash]').length === 1);
   check(await tabCount() === 2 && await activeLabel() === path.basename(repo2), 'open in a new tab: 2 tabs, second active');
   check((await win.textContent('#repoinfo')).includes('trunk'), 'second tab shows its own repo');
   check(await win.inputValue('#commitMsg') === '' && await win.isHidden('#detailBody'), 'new tab starts with an empty draft and no selection');
 
   await win.click('#tabList .tab:nth-child(1)');
-  await win.waitForFunction(() => document.querySelectorAll('#commitList li').length === 3);
+  await win.waitForFunction(() => document.querySelectorAll('#commitList li[data-hash]').length === 3);
   await win.waitForFunction(() => document.querySelector('#detailBody h2')?.textContent === 'two');
   check(await win.inputValue('#commitMsg') === 'draft for repo 1', 'switching back restores the draft');
   check(await win.locator('#commitList li.selected').count() === 1, 'switching back restores the selected commit');
 
   await win.keyboard.press('Control+Tab');
-  await win.waitForFunction(() => document.querySelectorAll('#commitList li').length === 1);
+  await win.waitForFunction(() => document.querySelectorAll('#commitList li[data-hash]').length === 1);
   check(await activeLabel() === path.basename(repo2), 'Ctrl+Tab cycles to the next tab');
 
   // Opening a subdirectory of an already open repo focuses that tab instead of duplicating it.
   await win.click('#tabList .tab:nth-child(1)');
-  await win.waitForFunction(() => document.querySelectorAll('#commitList li').length === 3);
+  await win.waitForFunction(() => document.querySelectorAll('#commitList li[data-hash]').length === 3);
   await app.evaluate(({ dialog }, p) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [p] }); }, path.join(repo2, 'sub'));
   await win.click('#openBtn');
   await win.waitForFunction(() => document.querySelectorAll('#tabList .tab').length === 2
-    && document.querySelectorAll('#commitList li').length === 1);
+    && document.querySelectorAll('#commitList li[data-hash]').length === 1);
   check(await activeLabel() === path.basename(repo2), 'subdir of an open repo reuses its tab');
 
   const saved = () => JSON.parse(fs.readFileSync(path.join(cfg, 'settings.json'), 'utf8'));
@@ -134,11 +159,11 @@ function rawStatus(port, p, headers) {
 
   await win.click('#tabList .tab.active .tab-close');
   await win.waitForFunction(() => document.querySelectorAll('#tabList .tab').length === 1
-    && document.querySelectorAll('#commitList li').length === 3);
+    && document.querySelectorAll('#commitList li[data-hash]').length === 3);
   check(await activeLabel() === path.basename(repo), 'closing the active tab shows the neighbour');
   await win.click('#newTabBtn'); // reopen repo2 so the relaunch check sees two tabs
   await win.waitForFunction(() => document.querySelectorAll('#tabList .tab').length === 2
-    && document.querySelectorAll('#commitList li').length === 1);
+    && document.querySelectorAll('#commitList li[data-hash]').length === 1);
   check(errors.length === 0, `no renderer errors after tab use ${errors.length ? JSON.stringify(errors) : ''}`);
 
   // ---- navigation lock (keep last: Playwright treats the cancelled navigation as pending)
